@@ -68,6 +68,12 @@ The detail behind the [README](../../README.md) feature list — settings, edge 
 - Reconnecting re-attaches automatically, to the last session you had open on that server.
 - If the server has no tmux installed, Relay offers the install command for its package manager.
 - Selecting an instance row detaches tmux and drops you into the server's raw shell.
+- Every session row has a status dot, refreshed every 2 seconds for each connected server while the app is in the foreground:
+  - **Ring** (who is attached): green when Relay is attached, orange when another terminal is, half green and half orange for both, grey for nobody.
+  - **Fill** (what it is doing), first match wins: blinking orange after a bell (15 s), blinking light blue while output is younger than 60 s, yellow when it worked for at least 2 s and then went quiet and you have not opened it since, empty when idle (nothing running and no output for 5 minutes), green for the session you are looking at, steady light blue otherwise.
+  - "Running" means the pane's shell has a child process (sampled with `ps` every 10 s); a running session never goes idle, background jobs included.
+  - tmux only flags a bell in a window nobody is viewing, and the flag shows up 1 to 3 s late. A second bell does not re-trigger until the window is selected.
+  - The dots stay steady when the system asks for reduced motion.
 
 ## Settings
 

@@ -73,6 +73,23 @@ export const constant = {
       'PATH=/home/linuxbrew/.linuxbrew/bin:/opt/homebrew/bin:/usr/local/bin:/opt/local/bin:${PATH:-/usr/bin:/bin}; ' +
       'relay_tmux_exe=$(readlink "/proc/$(pgrep -u "$(id -u)" -x "tmux: server" 2>/dev/null | head -n 1)/exe" 2>/dev/null); ' +
       'if [ -x "$relay_tmux_exe" ]; then PATH=$(dirname "$relay_tmux_exe"):$PATH; fi; export PATH;',
+    sessionStatus: {
+      // How long a bell keeps its session dot blinking orange.
+      bellPulseMs: 15000,
+      // Blink toggle rate; a timer toggles two fixed styles instead of
+      // animating a color, which would repaint every frame.
+      blinkIntervalMs: 600,
+      // No output for this long, and nothing running, makes a session idle.
+      idleMs: 300000,
+      // A session must work at least this long to be marked finished later.
+      minWorkingMs: 2000,
+      // Every connected server is polled this often while the app is active.
+      pollIntervalMs: 2000,
+      // The remote process tree (`ps`) is sampled at most this often.
+      processTreeSampleMs: 10000,
+      // Output younger than this means the session is working.
+      workingMs: 60000,
+    },
   },
   update: {
     apkAssetNameSuffix: '.apk',

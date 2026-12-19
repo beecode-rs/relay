@@ -1,14 +1,19 @@
 import { MaterialCommunityIcons } from '@expo/vector-icons';
 import type { ComponentProps } from 'react';
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
+import type { LayoutChangeEvent } from 'react-native';
 import { ActivityIndicator, Alert, Animated, Image, Modal, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { constant } from '@/constants/constant';
 import { FolderBrowserModal } from '@/components/folder-browser-modal';
 import { appInfo } from '@/constants/app';
+import { drawerMenuPositionUtil } from '@/features/terminal/drawer-menu-position-util';
+import type { DrawerMenuRect, DrawerMenuSize } from '@/features/terminal/drawer-menu-position-util';
+import { SessionStatusDot } from '@/features/terminal/session-status-dot';
 import type { RemoteBrowseSession } from '@/services/terminal/remote-browse';
 import { tmuxAttachUtil } from '@/services/terminal/tmux-attach';
+import type { TmuxSessionStatus } from '@/services/terminal/tmux-session-status';
 
 const DRAWER_WIDTH = 288;
 const BACKDROP_COLOR = 'rgba(0,0,0,0.5)';
@@ -27,6 +32,17 @@ const STATUS_FAILED = '#f44336';
 const MENU_ICON_BLUE = '#81d4fa';
 const MENU_ICON_PURPLE = '#ce93d8';
 const MENU_ICON_GREEN = '#66bb6a';
+const MENU_EDGE_MARGIN = 8;
+
+type MenuTarget = { kind: 'server'; profileId: string } | { kind: 'session'; profileId: string; sessionName: string };
+
+const toMenuKeyOf = (target: MenuTarget): string => {
+  if (target.kind === 'server') {
+    return `server:${target.profileId}`;
+  }
+
+  return `session:${target.profileId}:${target.sessionName}`;
+};
 
 const INVALID_SESSION_NAME_CHARS_PATTERN = /[.:]/;
 
@@ -47,6 +63,8 @@ export type ServersDrawerServer = {
   defaultPath: string;
   isLoading: boolean;
   listError: string | null;
+  // Session status dots keyed by session name, from the status poll.
+  sessionStatuses?: Record<string, TmuxSessionStatus>;
 };
 
 export type ServersDrawerProps = {
@@ -144,9 +162,15 @@ export function ServersDrawer({
     return new Animated.Value(-DRAWER_WIDTH);
   });
   const [collapsedProfileIds, setCollapsedProfileIds] = useState<string[]>([]);
-  const [menuTarget, setMenuTarget] = useState<
-    { kind: 'server'; profileId: string } | { kind: 'session'; profileId: string; sessionName: string } | null
-  >(null);
+  const [menuTarget, setMenuTarget] = useState<MenuTarget | null>(null);
+  // Where the pressed three-dot button sits, relative to the drawer root, so
+  // the menu drops down from it. Null until measured; the menu then falls back
+  // to a fixed spot.
+  const [menuAnchor, setMenuAnchor] = useState<DrawerMenuRect | null>(null);
+  const [menuSize, setMenuSize] = useState<DrawerMenuSize | null>(null);
+  const [rootSize, setRootSize] = useState<DrawerMenuSize | null>(null);
+  const rootRef = useRef<View>(null);
+  const menuButtonRefs = useRef(new Map<string, View>());
   const [createTargetId, setCreateTargetId] = useState<string | null>(null);
   const [sessionNameInput, setSessionNameInput] = useState('');
   const [pathInput, setPathInput] = useState('');
@@ -178,6 +202,70 @@ export function ServersDrawer({
   const createTarget = servers.find((server) => {
     return server.profileId === createTargetId;
   }) ?? null;
+
+  const handleOpenMenu = (target: MenuTarget) => {
+    setMenuTarget(target);
+    setMenuAnchor(null);
+    setMenuSize(null);
+    const button = menuButtonRefs.current.get(toMenuKeyOf(target));
+    const root = rootRef.current;
+    if (button === undefined || root === null) {
+      return;
+    }
+    button.measureInWindow((x, y, width, height) => {
+      root.measureInWindow((rootX, rootY) => {
+        setMenuAnchor({ height, width, x: x - rootX, y: y - rootY });
+      });
+    });
+  };
+
+  const toMenuButtonRef = (target: MenuTarget) => {
+    const key = toMenuKeyOf(target);
+    return (view: View | null) => {
+      if (view === null) {
+        menuButtonRefs.current.delete(key);
+        return;
+      }
+      menuButtonRefs.current.set(key, view);
+    };
+  };
+
+  const handleRootLayout = (event: LayoutChangeEvent) => {
+    const { height, width } = event.nativeEvent.layout;
+    setRootSize({ height, width });
+  };
+
+  const handleMenuCardLayout = (event: LayoutChangeEvent) => {
+    const { height, width } = event.nativeEvent.layout;
+    setMenuSize((previous) => {
+      if (previous !== null && previous.height === height && previous.width === width) {
+        return previous;
+      }
+
+      return { height, width };
+    });
+  };
+
+  const toMenuCardStyle = () => {
+    if (menuAnchor === null || rootSize === null) {
+      return styles.menuCardFallback;
+    }
+    if (menuSize === null) {
+      // Laid out invisible first so its size is known before it is placed
+      // next to the button.
+      return [styles.menuCardAnchored, styles.menuCardMeasuring];
+    }
+    const position = drawerMenuPositionUtil.toPosition({
+      anchor: menuAnchor,
+      bottomInset: safeAreaInsets.bottom,
+      container: rootSize,
+      margin: MENU_EDGE_MARGIN,
+      menu: menuSize,
+      topInset: safeAreaInsets.top,
+    });
+
+    return [styles.menuCardAnchored, position];
+  };
 
   const handleToggleCollapse = (profileId: string) => {
     setCollapsedProfileIds((previous) => {
@@ -380,7 +468,7 @@ export function ServersDrawer({
           }}
           style={styles.menuBackdropPressable}
         />
-        <View style={styles.menuCard}>
+        <View onLayout={handleMenuCardLayout} style={[styles.menuCard, toMenuCardStyle()]}>
           {isConnected
             ? renderMenuItem({
                 accessibilityLabel: `New session on ${server.displayName}`,
@@ -454,7 +542,7 @@ export function ServersDrawer({
           }}
           style={styles.menuBackdropPressable}
         />
-        <View style={styles.menuCard}>
+        <View onLayout={handleMenuCardLayout} style={[styles.menuCard, toMenuCardStyle()]}>
           {renderMenuItem({
             accessibilityLabel: `Rename session ${sessionName}`,
             color: MENU_ICON_BLUE,
@@ -536,10 +624,9 @@ export function ServersDrawer({
         }}
         testID={`tmux-session-row-${server.profileId}-${sessionName}`}
       >
-        <MaterialCommunityIcons
-          color={isCurrentSession ? CURRENT_SESSION_COLOR : MUTED_COLOR}
-          name="console"
-          size={18}
+        <SessionStatusDot
+          status={server.sessionStatuses?.[sessionName]}
+          testID={`tmux-session-dot-${server.profileId}-${sessionName}`}
         />
         <Text numberOfLines={1} style={[styles.sessionName, isCurrentSession ? styles.sessionNameCurrent : null]}>
           {sessionName}
@@ -548,8 +635,9 @@ export function ServersDrawer({
           accessibilityLabel={`Session actions for ${sessionName}`}
           accessibilityRole="button"
           onPress={() => {
-            setMenuTarget({ kind: 'session', profileId: server.profileId, sessionName });
+            handleOpenMenu({ kind: 'session', profileId: server.profileId, sessionName });
           }}
+          ref={toMenuButtonRef({ kind: 'session', profileId: server.profileId, sessionName })}
           style={styles.sessionActionButton}
           testID={`servers-drawer-session-menu-${server.profileId}-${sessionName}`}
         >
@@ -631,8 +719,9 @@ export function ServersDrawer({
             accessibilityLabel={`Instance actions for ${server.displayName}`}
             accessibilityRole="button"
             onPress={() => {
-              setMenuTarget({ kind: 'server', profileId: server.profileId });
+              handleOpenMenu({ kind: 'server', profileId: server.profileId });
             }}
+            ref={toMenuButtonRef({ kind: 'server', profileId: server.profileId })}
             style={styles.serverActionButton}
             testID={`servers-drawer-menu-${server.profileId}`}
           >
@@ -646,7 +735,7 @@ export function ServersDrawer({
 
   return (
     <Modal animationType="none" onRequestClose={handleClose} statusBarTranslucent transparent visible={isOpen}>
-      <View style={styles.backdrop}>
+      <View onLayout={handleRootLayout} ref={rootRef} style={styles.backdrop}>
         <Animated.View
           style={[
             styles.drawer,
@@ -910,9 +999,21 @@ const styles = StyleSheet.create({
   menuCard: {
     backgroundColor: '#1c1c1c',
     borderRadius: 8,
-    marginTop: 160,
-    marginHorizontal: 16,
+    elevation: 8,
     maxWidth: 220,
+    minWidth: 180,
+  },
+  menuCardAnchored: {
+    position: 'absolute',
+  },
+  menuCardFallback: {
+    marginHorizontal: 16,
+    marginTop: 160,
+  },
+  menuCardMeasuring: {
+    left: 0,
+    opacity: 0,
+    top: 0,
   },
   menuItem: {
     alignItems: 'center',

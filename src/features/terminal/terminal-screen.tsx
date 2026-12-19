@@ -54,6 +54,7 @@ import { DEFAULT_TERMINAL_PREFERENCE } from '@/services/terminal/terminal-prefer
 import type { FontSizeStepDirection } from '@/services/terminal/terminal-preference';
 import { TerminalPreferenceService } from '@/services/terminal/terminal-preference-service';
 import { tmuxAttachUtil } from '@/services/terminal/tmux-attach';
+import type { TmuxSessionStatus } from '@/services/terminal/tmux-session-status';
 import type { TmuxPaneDocument } from '@/services/terminal/tmux-pane-document';
 import type { SshConnectOptions } from '@/services/terminal/ssh-terminal-types';
 
@@ -76,6 +77,7 @@ export type TerminalScreenSession = Pick<
   | 'killTmuxSession'
   | 'listRemoteDirectories'
   | 'listTmuxSessions'
+  | 'pollTmuxSessionStatuses'
   | 'rejectHostKey'
   | 'renameTmuxSession'
   | 'resize'
@@ -135,6 +137,16 @@ type TmuxListingState = {
 
 const OUTPUT_TICK_MS = 32;
 const KEYBOARD_REFOCUS_DELAY_MS = 100;
+
+type TmuxStatusesByName = Record<string, TmuxSessionStatus>;
+
+const toStatusesByName = (statuses: TmuxSessionStatus[]): TmuxStatusesByName => {
+  return Object.fromEntries(
+    statuses.map((status) => {
+      return [status.name, status];
+    })
+  );
+};
 
 const EMPTY_SNAPSHOT: TerminalSnapshot = {
   rows: [],
@@ -300,6 +312,7 @@ export function TerminalScreen({
     return EMPTY_SNAPSHOT;
   });
   const [tmuxListings, setTmuxListings] = useState<Record<string, TmuxListingState>>({});
+  const [tmuxStatuses, setTmuxStatuses] = useState<Record<string, TmuxStatusesByName>>({});
   const [armedModifier, setArmedModifier] = useState<TerminalModifierName | null>(null);
   const [isModifierLocked, setIsModifierLocked] = useState(false);
   const [isDrawerOpen, setIsDrawerOpen] = useState(false);
@@ -815,8 +828,64 @@ export function TerminalScreen({
     };
   }, [applyTmuxListResult, terminalTarget, activeSession]);
 
+  const applyTmuxStatuses = useCallback((targetProfileId: string, statuses: TmuxSessionStatus[] | null) => {
+    setTmuxStatuses((previous) => {
+      if (statuses === null) {
+        if (previous[targetProfileId] === undefined) {
+          return previous;
+        }
+        const { [targetProfileId]: _dropped, ...rest } = previous;
+
+        return rest;
+      }
+      const next = toStatusesByName(statuses);
+      // Most polls change nothing; keep the same object so the drawer does
+      // not re-render for them.
+      if (JSON.stringify(previous[targetProfileId]) === JSON.stringify(next)) {
+        return previous;
+      }
+
+      return { ...previous, [targetProfileId]: next };
+    });
+  }, []);
+
+  const pollTmuxStatuses = useCallback(() => {
+    registry.list().forEach((entry) => {
+      if (entry.session.status !== 'connected') {
+        applyTmuxStatuses(entry.profileId, null);
+        return;
+      }
+      const isDisplayed = terminalTargetRef.current?.profileId === entry.profileId;
+      void entry.session.pollTmuxSessionStatuses({ isDisplayed }).then((statuses) => {
+        // A skipped or failed poll keeps the last known dots; only a lost
+        // connection clears them (above).
+        if (statuses !== null) {
+          applyTmuxStatuses(entry.profileId, statuses);
+        }
+      });
+    });
+  }, [applyTmuxStatuses, registry]);
+
+  // Every connected server is polled while the app is in the foreground, not
+  // only while the drawer is open: a job that works and goes quiet while the
+  // drawer is closed must still be seen working to be marked finished. Each
+  // poll is one exec over the existing ssh connection.
+  useEffect(() => {
+    const timer = setInterval(() => {
+      if (AppState.currentState === 'background') {
+        return;
+      }
+      pollTmuxStatuses();
+    }, constant.tmux.sessionStatus.pollIntervalMs);
+
+    return () => {
+      clearInterval(timer);
+    };
+  }, [pollTmuxStatuses]);
+
   const handleOpenDrawer = () => {
     setIsDrawerOpen(true);
+    pollTmuxStatuses();
     void reloadProfiles();
     registry.list().forEach((entry) => {
       if (entry.session.status === 'connected') {
@@ -1164,6 +1233,7 @@ export function TerminalScreen({
       defaultPath: profile.remotePath ?? '',
       isLoading: listing.isLoading,
       listError: listing.error,
+      sessionStatuses: tmuxStatuses[profile.id],
     };
   });
 

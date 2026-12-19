@@ -6,6 +6,7 @@ import { TerminalSession } from '@/services/terminal/terminal-session';
 import type { TerminalSessionState, TerminalSessionStatus } from '@/services/terminal/terminal-session';
 import { tmuxAttachUtil } from '@/services/terminal/tmux-attach';
 import { tmuxCheckUtil } from '@/services/terminal/tmux-check';
+import { tmuxStatusUtil } from '@/services/terminal/tmux-status';
 import type { SshConnectOptions } from '@/services/terminal/ssh-terminal-types';
 
 jest.mock('react-native', () => {
@@ -1175,5 +1176,125 @@ describe('TerminalSession.isRemoteScrollEnabled', () => {
     bridge.emitData('\x1b[?1000h');
     await waitForEmulatorWrites();
     expect(session.isRemoteScrollEnabled).toBe(true);
+  });
+});
+
+describe('TerminalSession.pollTmuxSessionStatuses', () => {
+  const STATUS_STDOUT = 'S:1:work\nS:1:play\nP:1700000000:0:4101:0:work\nP:1700000000:0:4201:0:play\nC:5:/dev/pts/2:play\nC:9:/dev/pts/7:work\n';
+
+  const createClockHarness = (startAtMs: number) => {
+    const clock = { nowMs: startAtMs };
+    const bridge = createMockSshBridge();
+    const session = new TerminalSession({
+      port: bridge,
+      createEmulator: createTerminalEmulator,
+      now: () => {
+        return clock.nowMs;
+      },
+    });
+
+    return { bridge, clock, session };
+  };
+
+  it('polls over the exec channel, never a login shell, and includes the first process sample', async () => {
+    const { bridge, session } = createClockHarness(1_700_000_000_000);
+    bridge.queueExecResult({ exitCode: 0, stderr: '', stdout: 'tmux=present\nuid=1000\n' });
+    await session.start(profile);
+    await waitForEmulatorWrites();
+    bridge.queueExecResult({ exitCode: 0, stderr: '', stdout: `${STATUS_STDOUT}R:4101\n` });
+
+    const statuses = await session.pollTmuxSessionStatuses({ isDisplayed: true });
+
+    expect(bridge.loginShellCalls).toEqual([]);
+    expect(bridge.execCalls[1]).toBe(tmuxStatusUtil.toStatusScript({ isProcessTreeIncluded: true }));
+    expect(statuses?.map((status) => {
+      return {
+        isAttachedByApp: status.isAttachedByApp,
+        isAttachedElsewhere: status.isAttachedElsewhere,
+        isOpen: status.isOpen,
+        isRunning: status.isRunning,
+        name: status.name,
+      };
+    })).toEqual([
+      { isAttachedByApp: true, isAttachedElsewhere: false, isOpen: true, isRunning: true, name: 'work' },
+      { isAttachedByApp: false, isAttachedElsewhere: true, isOpen: false, isRunning: false, name: 'play' },
+    ]);
+  });
+
+  it('samples the process tree at most every ten seconds and keeps the last sample between', async () => {
+    const { bridge, clock, session } = createClockHarness(1_700_000_000_000);
+    bridge.queueExecResult({ exitCode: 0, stderr: '', stdout: 'tmux=present\nuid=1000\n' });
+    await session.start(profile);
+    await waitForEmulatorWrites();
+    bridge.queueExecResult({ exitCode: 0, stderr: '', stdout: `${STATUS_STDOUT}R:4101\n` });
+    await session.pollTmuxSessionStatuses({ isDisplayed: true });
+
+    clock.nowMs += 2000;
+    bridge.queueExecResult({ exitCode: 0, stderr: '', stdout: STATUS_STDOUT });
+    const cached = await session.pollTmuxSessionStatuses({ isDisplayed: true });
+
+    expect(bridge.execCalls[2]).toBe(tmuxStatusUtil.toStatusScript({ isProcessTreeIncluded: false }));
+    expect(cached?.[0]?.isRunning).toBe(true);
+
+    clock.nowMs += 8000;
+    await session.pollTmuxSessionStatuses({ isDisplayed: true });
+
+    expect(bridge.execCalls[3]).toBe(tmuxStatusUtil.toStatusScript({ isProcessTreeIncluded: true }));
+  });
+
+  it('marks nothing open or attached by this app while the shell is detached', async () => {
+    const { bridge, session } = createClockHarness(1_700_000_000_000);
+    bridge.queueExecResult({ exitCode: 0, stderr: '', stdout: 'tmux=present\nuid=1000\n' });
+    await session.start(profile, { shouldAttachTmux: false });
+    bridge.queueExecResult({ exitCode: 0, stderr: '', stdout: STATUS_STDOUT });
+
+    const statuses = await session.pollTmuxSessionStatuses({ isDisplayed: true });
+
+    expect(statuses?.[0]?.isOpen).toBe(false);
+    expect(statuses?.[0]?.isAttachedByApp).toBe(false);
+    expect(statuses?.[0]?.isAttachedElsewhere).toBe(true);
+  });
+
+  it('marks nothing open on a server whose terminal is not displayed', async () => {
+    const { bridge, session } = createClockHarness(1_700_000_000_000);
+    bridge.queueExecResult({ exitCode: 0, stderr: '', stdout: 'tmux=present\nuid=1000\n' });
+    await session.start(profile);
+    await waitForEmulatorWrites();
+    bridge.queueExecResult({ exitCode: 0, stderr: '', stdout: STATUS_STDOUT });
+
+    const statuses = await session.pollTmuxSessionStatuses({ isDisplayed: false });
+
+    expect(statuses?.[0]?.isOpen).toBe(false);
+    expect(statuses?.[0]?.isAttachedByApp).toBe(true);
+  });
+
+  it('returns null while not connected or when the exec fails', async () => {
+    const { bridge, session } = createClockHarness(1_700_000_000_000);
+
+    expect(await session.pollTmuxSessionStatuses({ isDisplayed: true })).toBeNull();
+    expect(bridge.execCalls).toEqual([]);
+
+    await session.start(profile);
+    await waitForEmulatorWrites();
+    bridge.queueExecResult(new Error('exec channel refused'));
+
+    expect(await session.pollTmuxSessionStatuses({ isDisplayed: true })).toBeNull();
+  });
+
+  it('skips a poll while the previous one is still in flight', async () => {
+    const { bridge, session } = createClockHarness(1_700_000_000_000);
+    await session.start(profile);
+    await waitForEmulatorWrites();
+    const controls = bridge.deferNextExec();
+    const first = session.pollTmuxSessionStatuses({ isDisplayed: true });
+    await waitForEmulatorWrites();
+
+    expect(await session.pollTmuxSessionStatuses({ isDisplayed: true })).toBeNull();
+
+    controls.resolve({ exitCode: 0, stderr: '', stdout: STATUS_STDOUT });
+
+    expect((await first)?.map((status) => {
+      return status.name;
+    })).toEqual(['work', 'play']);
   });
 });

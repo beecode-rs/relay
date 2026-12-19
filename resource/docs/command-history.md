@@ -19,6 +19,7 @@ The fix has two halves: prefer channels that never touch an interactive shell at
 Everything Relay does over an SSH **exec channel** or **SFTP** never passes through an interactive shell's line editor, so it can never be recorded:
 
 - the tmux probe, session-list read-back, focus/detach/scroll scripts, and session-path reads (`Ssh2ShellClientBase.exec`)
+- the session status poll behind the drawer dots (`TerminalSession.pollTmuxSessionStatuses`, every 2 s): a login shell per poll would record one enable line every poll, so it runs on exec and shares the exec channel's socket with focus/detach/scroll
 - kill/rename/create session one-shots (moved onto exec by this change — they need no interactivity)
 - remote directory browsing (SFTP `readDir`)
 

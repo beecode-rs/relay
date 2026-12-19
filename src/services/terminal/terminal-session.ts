@@ -13,6 +13,9 @@ import { createTerminalEmulator } from '@/services/terminal/terminal-emulator';
 import type { TerminalEmulator, TerminalEmulatorFactory } from '@/services/terminal/terminal-emulator';
 import type { TerminalSnapshot } from '@/services/terminal/terminal-serializer';
 import { tmuxPaneDocumentUtil } from '@/services/terminal/tmux-pane-document';
+import { tmuxSessionStatusUtil } from '@/services/terminal/tmux-session-status';
+import type { TmuxSessionMemory, TmuxSessionStatus } from '@/services/terminal/tmux-session-status';
+import { tmuxStatusUtil } from '@/services/terminal/tmux-status';
 import type { TmuxPaneDocument } from '@/services/terminal/tmux-pane-document';
 import type {
   SshBridgeError,
@@ -46,6 +49,8 @@ export type TerminalSessionState = {
 };
 
 export type TerminalSessionListener = (state: TerminalSessionState) => void;
+
+type ParentPidSample = { parentPids: ReadonlySet<number>; sampledAtMs: number };
 
 const TMUX_SCROLL_FLUSH_DELAY_MS = 120;
 const ACTIVE_STATUSES: readonly TerminalSessionStatus[] = [
@@ -85,10 +90,16 @@ export class TerminalSession {
   private tmuxAttached = false;
   private pendingTmuxScrollRows = 0;
   private isTmuxScrollFlushScheduled = false;
+  private readonly now: () => number;
+  private tmuxStatusMemory: ReadonlyMap<string, TmuxSessionMemory> = new Map();
+  private parentPidSample: ParentPidSample | null = null;
+  private isTmuxStatusPollInFlight = false;
+  private tmuxStatusEpoch = 0;
 
-  constructor(params: { port?: SshTerminalPort; createEmulator?: TerminalEmulatorFactory }) {
+  constructor(params: { port?: SshTerminalPort; createEmulator?: TerminalEmulatorFactory; now?: () => number }) {
     this.port = params.port ?? sshTerminalPort;
     this.createEmulator = params.createEmulator ?? createTerminalEmulator;
+    this.now = params.now ?? Date.now;
   }
 
   get status(): TerminalSessionStatus {
@@ -238,6 +249,7 @@ export class TerminalSession {
     this.batcher.clear();
     this.tmuxAttached = false;
     this.pendingTmuxScrollRows = 0;
+    this.resetTmuxStatus();
     this.emulator = this.createEmulator(this.size);
     this.updateState({ status: 'connecting' });
     this.connectionAttemptActive = true;
@@ -320,6 +332,54 @@ export class TerminalSession {
       const message = error instanceof Error ? error.message : String(error);
 
       return { kind: 'error', message: `Could not list tmux sessions: ${message}` };
+    }
+  }
+
+  // Status of every tmux session for the drawer dots. It runs on the exec
+  // channel, not in a login shell like listTmuxSessions: a login shell per
+  // poll would cost far more and record one history enable line every poll.
+  // isDisplayed tells whether this server's terminal is the one on screen;
+  // only then is the session this shell is attached to "open". Null while
+  // not connected, while a poll is already in flight, or when it failed.
+  async pollTmuxSessionStatuses(params: { isDisplayed: boolean }): Promise<TmuxSessionStatus[] | null> {
+    await this.tmuxAutoAttach;
+    if (this.state.status !== 'connected' || this.isTmuxStatusPollInFlight) {
+      return null;
+    }
+    this.isTmuxStatusPollInFlight = true;
+    const epoch = this.tmuxStatusEpoch;
+    try {
+      const isProcessTreeIncluded = this.isProcessTreeSampleDue();
+      const result = await this.port.exec(tmuxStatusUtil.toStatusScript({ isProcessTreeIncluded }));
+      if (epoch !== this.tmuxStatusEpoch || this.state.status !== 'connected') {
+        return null;
+      }
+      const nowMs = this.now();
+      const snapshot = tmuxStatusUtil.parse({ isProcessTreeIncluded, stdout: result.stdout });
+      if (snapshot.parentPids !== null) {
+        this.parentPidSample = { parentPids: new Set(snapshot.parentPids), sampledAtMs: nowMs };
+      }
+      // Without an attached shell the newest client is someone else's, so
+      // nothing is this app's and every client counts as elsewhere.
+      const ownClient = this.tmuxAttached ? tmuxStatusUtil.toOwnClient({ clientRows: snapshot.clientRows }) : null;
+      const evaluation = tmuxSessionStatusUtil.evaluate({
+        facts: tmuxStatusUtil.toSessionFacts({ ownClientTty: ownClient?.tty ?? null, snapshot }),
+        memoryByName: this.tmuxStatusMemory,
+        nowMs,
+        openSessionName: params.isDisplayed ? (ownClient?.session ?? null) : null,
+        parentPids: this.parentPidSample?.parentPids ?? new Set<number>(),
+        settings: constant.tmux.sessionStatus,
+      });
+      this.tmuxStatusMemory = evaluation.memoryByName;
+
+      return evaluation.statuses;
+    } catch {
+      return null;
+    } finally {
+      // A reconnect already cleared the flag for its own polls.
+      if (epoch === this.tmuxStatusEpoch) {
+        this.isTmuxStatusPollInFlight = false;
+      }
     }
   }
 
@@ -573,6 +633,24 @@ export class TerminalSession {
     }
 
     return newestClientSessionName;
+  }
+
+  // A failed or empty ps run still counts as a sample: nothing runs until the
+  // next one, which keeps a server without procps from paying for ps on
+  // every poll.
+  private isProcessTreeSampleDue(): boolean {
+    if (this.parentPidSample === null) {
+      return true;
+    }
+
+    return this.now() - this.parentPidSample.sampledAtMs >= constant.tmux.sessionStatus.processTreeSampleMs;
+  }
+
+  private resetTmuxStatus(): void {
+    this.tmuxStatusEpoch += 1;
+    this.tmuxStatusMemory = new Map();
+    this.parentPidSample = null;
+    this.isTmuxStatusPollInFlight = false;
   }
 
   private updateState(state: TerminalSessionState): void {

@@ -16,6 +16,7 @@ import type { ServerLastSessionStore } from '@/services/connection/server-last-s
 import type { ActiveServerStore } from '@/services/connection/active-server-store';
 import type { TerminalSnapshot } from '@/services/terminal/terminal-serializer';
 import type { TmuxPaneDocument } from '@/services/terminal/tmux-pane-document';
+import type { TmuxSessionStatus } from '@/services/terminal/tmux-session-status';
 import type { TerminalSessionState } from '@/services/terminal/terminal-session';
 import type { SshConnectOptions } from '@/services/terminal/ssh-terminal-types';
 
@@ -110,7 +111,9 @@ type FakeSession = TerminalScreenSession & {
   listRemoteDirectoriesCalls: { path: string }[];
   listTmuxSessionsCalls: number;
   paneDocument: TmuxPaneDocument | null;
+  pollTmuxSessionStatusesCalls: { isDisplayed: boolean }[];
   rejectedHostKeyCount: number;
+  tmuxStatuses: TmuxSessionStatus[] | null;
   remoteDirectories: string[];
   renamedTmuxSessions: { nextSessionName: string; sessionName: string }[];
   resized: { cols: number; rows: number }[];
@@ -247,6 +250,13 @@ const createFakeSession = (
         currentSessionName: this.tmuxCurrentSessionName,
         sessionNames: this.tmuxSessions,
       };
+    },
+    pollTmuxSessionStatusesCalls: [],
+    tmuxStatuses: null,
+    async pollTmuxSessionStatuses(params: { isDisplayed: boolean }) {
+      this.pollTmuxSessionStatusesCalls.push(params);
+
+      return this.tmuxStatuses;
     },
     rejectHostKey() {
       this.rejectedHostKeyCount += 1;
@@ -1110,6 +1120,55 @@ describe('TerminalScreen tmux install prompt', () => {
     });
     expect(alertSpy).toHaveBeenCalledTimes(2);
     alertSpy.mockRestore();
+  });
+});
+
+describe('TerminalScreen session status dots', () => {
+  const WORK_STATUS: TmuxSessionStatus = {
+    hasBell: false,
+    isAttachedByApp: true,
+    isAttachedElsewhere: false,
+    isBellActive: false,
+    isFinished: false,
+    isIdle: false,
+    isOpen: true,
+    isRunning: true,
+    isWorking: true,
+    lastOutputAtMs: 1_700_000_000_000,
+    name: 'work',
+    panePids: [4101],
+    windows: 1,
+  };
+
+  it('polls the displayed server when the drawer opens and shows its status dots', async () => {
+    const session = createFakeSession('connected', CONNECT_OPTIONS);
+    session.tmuxSessions = ['work', 'play'];
+    session.tmuxStatuses = [WORK_STATUS];
+    await renderScreen(session);
+    await fireEvent.press(screen.getByRole('button', { name: 'Instances' }));
+
+    await waitFor(() => {
+      expect(screen.getByLabelText('attached in this app, working')).toBeTruthy();
+    });
+    expect(session.pollTmuxSessionStatusesCalls).toContainEqual({ isDisplayed: true });
+    expect(screen.getByLabelText('status unknown')).toBeTruthy();
+  });
+
+  it('keeps polling every connected server on the poll interval', async () => {
+    jest.useFakeTimers();
+    try {
+      const session = createFakeSession('connected', CONNECT_OPTIONS);
+      await renderScreen(session);
+      const callsBefore = session.pollTmuxSessionStatusesCalls.length;
+
+      await act(async () => {
+        jest.advanceTimersByTime(constant.tmux.sessionStatus.pollIntervalMs * 2);
+      });
+
+      expect(session.pollTmuxSessionStatusesCalls.length).toBeGreaterThanOrEqual(callsBefore + 2);
+    } finally {
+      jest.useRealTimers();
+    }
   });
 });
 
