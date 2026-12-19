@@ -193,6 +193,38 @@ describe('ServersDrawer instance selection', () => {
   });
 });
 
+describe('ServersDrawer dot legend', () => {
+  it('starts collapsed and expands from its toggle', async () => {
+    const { getByTestId, queryByTestId } = await render(<ServersDrawer {...createProps()} />);
+    expect(queryByTestId('tmux-dot-legend')).toBeNull();
+    expect(getByTestId('tmux-dot-legend-toggle').props.accessibilityState).toEqual({ expanded: false });
+
+    await fireEvent.press(getByTestId('tmux-dot-legend-toggle'));
+
+    expect(getByTestId('tmux-dot-legend')).toBeTruthy();
+    expect(getByTestId('tmux-dot-legend-item-attached-by-app')).toBeTruthy();
+    expect(getByTestId('tmux-dot-legend-item-working')).toBeTruthy();
+    expect(getByTestId('tmux-dot-legend-item-bell')).toBeTruthy();
+    expect(getByTestId('tmux-dot-legend-toggle').props.accessibilityState).toEqual({ expanded: true });
+  });
+
+  it('collapses again from its toggle', async () => {
+    const { getByTestId, queryByTestId } = await render(<ServersDrawer {...createProps()} />);
+    await fireEvent.press(getByTestId('tmux-dot-legend-toggle'));
+    await fireEvent.press(getByTestId('tmux-dot-legend-toggle'));
+    expect(queryByTestId('tmux-dot-legend')).toBeNull();
+  });
+
+  it('keeps the session list and the footer while expanded', async () => {
+    const { getByTestId, getByText } = await render(<ServersDrawer {...createProps()} />);
+    await fireEvent.press(getByTestId('tmux-dot-legend-toggle'));
+    expect(getByTestId('tmux-session-row-profile-b-solo')).toBeTruthy();
+    expect(getByText('solo')).toBeTruthy();
+    expect(getByTestId('tmux-settings-row')).toBeTruthy();
+    expect(getByTestId('tmux-about-row')).toBeTruthy();
+  });
+});
+
 describe('ServersDrawer instance menu', () => {
   it('opens the menu from the kebab button', async () => {
     const { getByTestId } = await render(<ServersDrawer {...createProps()} />);

@@ -10,6 +10,7 @@ import { FolderBrowserModal } from '@/components/folder-browser-modal';
 import { appInfo } from '@/constants/app';
 import { drawerMenuPositionUtil } from '@/features/terminal/drawer-menu-position-util';
 import type { DrawerMenuRect, DrawerMenuSize } from '@/features/terminal/drawer-menu-position-util';
+import { SessionDotLegend } from '@/features/terminal/session-dot-legend';
 import { SessionStatusDot } from '@/features/terminal/session-status-dot';
 import type { RemoteBrowseSession } from '@/services/terminal/remote-browse';
 import { tmuxAttachUtil } from '@/services/terminal/tmux-attach';
@@ -773,6 +774,7 @@ export function ServersDrawer({
               return renderServerGroup(server);
             })}
           </ScrollView>
+          <SessionDotLegend />
           <View style={styles.drawerFooter}>
             <Pressable
               accessibilityLabel="Open settings"

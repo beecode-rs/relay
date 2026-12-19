@@ -74,6 +74,7 @@ The detail behind the [README](../../README.md) feature list — settings, edge 
   - "Running" means the pane's shell has a child process (sampled with `ps` every 10 s); a running session never goes idle, background jobs included.
   - tmux only flags a bell in a window nobody is viewing, and the flag shows up 1 to 3 s late. A second bell does not re-trigger until the window is selected.
   - The dots stay steady when the system asks for reduced motion.
+- A **Dot legend** row sits under the session list, collapsed to one line. Tapping it expands the ring and fill meanings above, each with a sample dot, and tapping again hides it.
 
 ## Settings
 

@@ -3,6 +3,8 @@
 Reference implementation: `tmux-companion` at `/Users/milos/code/tmux-companion` (uncommitted working tree, December 2026).
 This document is the input for bringing the same session status dots to Relay.
 
+Status in Relay: the dots shipped in v0.6.0 and the legend (section 4.4) was added after that. Sections 2 to 5 are now reference material for both apps: Relay keeps its thresholds in `constant.tmux.sessionStatus`, uses `:` separated rows with a section prefix instead of tabs and tags, and runs each tmux list as its own invocation.
+
 Verified against tmux 3.8a on macOS (local) and tmux 3.6 on Linux (`ai-box.lan`). Source of tmux 3.3a through 3.8a was read for every tmux behavior listed below.
 
 ## 1. Requests and what was done
@@ -18,6 +20,7 @@ Verified against tmux 3.8a on macOS (local) and tmux 3.6 on Linux (`ai-box.lan`)
 | 7 | "Sometimes I don't see any dot", asked for options | Options A to F were offered. The owner chose A, B, C. All three are done. |
 | 8 | Is this a performance hit? | Measured. The status check is cheap, the pulse was not. The pulse was replaced by a timer driven blink. |
 | 9 | This handoff | This document. |
+| 10 | A legend for the ring and dot, place to be chosen | Done as a collapsible bar at the bottom of the session list. See section 4.4. |
 
 ## 2. Signals read from tmux
 
@@ -209,6 +212,16 @@ Each dot has a hover text with its states, for example "attached in this app, wo
 - One shared timer flips a phase every 600 ms. It runs only while at least one dot needs to blink, and only those dots re-render.
 - Working dot: light blue and pale blue. Bell dot: orange and lighter orange plus a glow.
 - If the operating system asks for reduced motion, the dots stay steady.
+
+### 4.4 Legend
+
+- A one-line "Dot legend" bar sits at the bottom of the session list, collapsed by default. A click expands the legend above it and pushes the session list up, a second click hides it.
+- Two groups, each row a sample dot drawn with the real dot styles plus a label.
+- Ring: attached in this app, attached elsewhere, attached here and elsewhere, not attached.
+- Dot: working, active or running, finished, the session you have open, idle, bell. The labels use the current settings values, for example "Idle, no output for 5 min".
+- The blinking samples are drawn in their bright phase and do not blink themselves, so the legend costs nothing.
+- It never takes more than 70% of the list height and scrolls internally in a short window.
+- Every dot also has a hover text with its own states, for example "attached in this app, working".
 
 ## 5. Polling
 

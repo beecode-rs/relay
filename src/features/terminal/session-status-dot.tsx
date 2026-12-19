@@ -1,9 +1,11 @@
 import { StyleSheet, View } from 'react-native';
 
-import { sessionStatusDotUtil } from '@/features/terminal/session-status-dot-util';
+import {
+  type SessionDotState,
+  sessionStatusDotUtil,
+} from '@/features/terminal/session-status-dot-util';
 import { useBlinkPhase } from '@/features/terminal/use-blink-phase';
 import { useReducedMotion } from '@/hooks/use-reduced-motion';
-import type { TmuxSessionStatus } from '@/services/terminal/tmux-session-status';
 
 const DOT_SIZE = 16;
 const RING_WIDTH = 3;
@@ -11,9 +13,10 @@ const RING_GAP = 1;
 const FILL_SIZE = DOT_SIZE - 2 * (RING_WIDTH + RING_GAP);
 
 export type SessionStatusDotProps = {
+  // Only the status booleans are read, so the legend can feed a sample state.
   // Undefined until the first status poll of the server answers; the dot
   // then shows only the grey ring so the row keeps its layout.
-  status: TmuxSessionStatus | undefined;
+  status: SessionDotState | undefined;
   testID?: string;
 };
 
