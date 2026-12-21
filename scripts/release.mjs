@@ -4,7 +4,7 @@ import { readFileSync, writeFileSync } from 'node:fs'
 const packageJsonPath = new URL('../package.json', import.meta.url)
 const appJsonPath = new URL('../app.json', import.meta.url)
 
-const bumpLevels = ['major', 'minor', 'patch']
+const bumpLevels = ['breaking', 'feature', 'fix']
 
 const bumpVersion = (version, level) => {
   const parts = version.split('.').map(Number)
@@ -13,10 +13,10 @@ const bumpVersion = (version, level) => {
   })) {
     return undefined
   }
-  if (level === 'major') {
+  if (level === 'breaking') {
     return `${parts[0] + 1}.0.0`
   }
-  if (level === 'minor') {
+  if (level === 'feature') {
     return `${parts[0]}.${parts[1] + 1}.0`
   }
   return `${parts[0]}.${parts[1]}.${parts[2] + 1}`
@@ -38,7 +38,7 @@ const assertCleanWorkTree = () => {
 const level = process.argv[2]
 
 if (!bumpLevels.includes(level)) {
-  console.error('Usage: node ./scripts/release.mjs <major|minor|patch>')
+  console.error('Usage: node ./scripts/release.mjs <breaking|feature|fix>')
   process.exit(1)
 }
 
