@@ -674,12 +674,12 @@ describe('TerminalSession.cloneTmuxSession', () => {
     await session.start(profile);
     bridge.queueExecResult({ exitCode: 0, stderr: '', stdout: '/srv/app\n' });
 
-    const wasCloned = await session.cloneTmuxSession({ nextSessionName: 'work-copy', sessionName: 'work' });
+    const wasCloned = await session.cloneTmuxSession({ nextSessionName: 'work-01', sessionName: 'work' });
 
     expect(wasCloned).toBe(true);
     expect(bridge.execCalls).toContain(tmuxAttachUtil.toSessionPathScript({ sessionName: 'work' }));
     expect(bridge.execCalls).toContain(
-      tmuxAttachUtil.toCreateSessionScript({ sessionName: 'work-copy', startPath: '/srv/app' })
+      tmuxAttachUtil.toCreateSessionScript({ sessionName: 'work-01', startPath: '/srv/app' })
     );
     expect(bridge.loginShellCalls).toEqual([]);
   });
@@ -690,17 +690,17 @@ describe('TerminalSession.cloneTmuxSession', () => {
     await session.start(profile);
     bridge.queueExecResult({ exitCode: 0, stderr: '', stdout: '' });
 
-    const wasCloned = await session.cloneTmuxSession({ nextSessionName: 'work-copy', sessionName: 'work' });
+    const wasCloned = await session.cloneTmuxSession({ nextSessionName: 'work-01', sessionName: 'work' });
 
     expect(wasCloned).toBe(true);
-    expect(bridge.execCalls).toContain(tmuxAttachUtil.toCreateSessionScript({ sessionName: 'work-copy' }));
+    expect(bridge.execCalls).toContain(tmuxAttachUtil.toCreateSessionScript({ sessionName: 'work-01' }));
     expect(bridge.loginShellCalls).toEqual([]);
   });
 
   it('returns false while not connected', async () => {
     const { bridge, session } = createHarness();
 
-    const wasCloned = await session.cloneTmuxSession({ nextSessionName: 'work-copy', sessionName: 'work' });
+    const wasCloned = await session.cloneTmuxSession({ nextSessionName: 'work-01', sessionName: 'work' });
 
     expect(wasCloned).toBe(false);
     expect(bridge.execCalls).toEqual([]);
@@ -713,7 +713,7 @@ describe('TerminalSession.cloneTmuxSession', () => {
     await session.start(profile);
     bridge.queueExecResult(new Error('exec failed'));
 
-    const wasCloned = await session.cloneTmuxSession({ nextSessionName: 'work-copy', sessionName: 'work' });
+    const wasCloned = await session.cloneTmuxSession({ nextSessionName: 'work-01', sessionName: 'work' });
 
     expect(wasCloned).toBe(false);
     expect(bridge.loginShellCalls).toEqual([]);

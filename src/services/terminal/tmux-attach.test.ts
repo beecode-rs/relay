@@ -49,7 +49,7 @@ describe('tmuxAttachUtil.toCommand', () => {
     const command = tmuxAttachUtil.toCommand({});
 
     expect(command).toBe(
-      `${constant.tmux.pathPrelude} tmux attach-session 2>/dev/null || tmux new-session -A -s s01`
+      `${constant.tmux.pathPrelude} tmux attach-session 2>/dev/null || tmux new-session -A -s s-01`
     );
   });
 
@@ -60,16 +60,16 @@ describe('tmuxAttachUtil.toCommand', () => {
     expect(command).toContain('tmux attach-session');
   });
 
-  it('creates s01 with attach fallback so a duplicate name cannot fail', () => {
+  it('creates s-01 with attach fallback so a duplicate name cannot fail', () => {
     const command = tmuxAttachUtil.toCommand({});
 
-    expect(command).toContain('tmux new-session -A -s s01');
+    expect(command).toContain('tmux new-session -A -s s-01');
   });
 
   it('starts the created session in the given start path', () => {
     const command = tmuxAttachUtil.toCommand({ startPath: '/srv/app' });
 
-    expect(command).toContain("tmux new-session -A -s s01 -c '/srv/app'");
+    expect(command).toContain("tmux new-session -A -s s-01 -c '/srv/app'");
   });
 
   it('omits the start directory for an empty start path', () => {
@@ -82,7 +82,7 @@ describe('tmuxAttachUtil.toCommand', () => {
     const command = tmuxAttachUtil.toCommand({ preferredSessionName: 'work' });
 
     expect(command).toBe(
-      `${constant.tmux.pathPrelude} tmux attach-session -t work 2>/dev/null || tmux attach-session 2>/dev/null || tmux new-session -A -s s01`
+      `${constant.tmux.pathPrelude} tmux attach-session -t work 2>/dev/null || tmux attach-session 2>/dev/null || tmux new-session -A -s s-01`
     );
   });
 
@@ -237,22 +237,28 @@ describe('tmuxAttachUtil.toRenameSessionScript', () => {
 });
 
 describe('tmuxAttachUtil.toNextSessionName', () => {
-  it('starts at s01 when no sessions exist', () => {
+  it('starts at s-01 when no sessions exist', () => {
     const sessionName = tmuxAttachUtil.toNextSessionName({ sessionNames: [] });
 
-    expect(sessionName).toBe('s01');
+    expect(sessionName).toBe('s-01');
   });
 
   it('continues after the highest default-numbered session', () => {
-    const sessionName = tmuxAttachUtil.toNextSessionName({ sessionNames: ['s01', 's02'] });
+    const sessionName = tmuxAttachUtil.toNextSessionName({ sessionNames: ['s-01', 's-02'] });
 
-    expect(sessionName).toBe('s03');
+    expect(sessionName).toBe('s-03');
   });
 
   it('ignores custom names and gaps in the numbering', () => {
-    const sessionName = tmuxAttachUtil.toNextSessionName({ sessionNames: ['work', 's01', 's04'] });
+    const sessionName = tmuxAttachUtil.toNextSessionName({ sessionNames: ['work', 's-01', 's-04'] });
 
-    expect(sessionName).toBe('s05');
+    expect(sessionName).toBe('s-05');
+  });
+
+  it('ignores legacy default names that lack the hyphen', () => {
+    const sessionName = tmuxAttachUtil.toNextSessionName({ sessionNames: ['s01', 's02'] });
+
+    expect(sessionName).toBe('s-01');
   });
 });
 
@@ -337,23 +343,47 @@ describe('tmuxAttachUtil.toSessionPathOf', () => {
 });
 
 describe('tmuxAttachUtil.toCloneSessionName', () => {
-  it('appends -copy to the source name', () => {
-    expect(tmuxAttachUtil.toCloneSessionName({ sessionName: 'work', sessionNames: [] })).toBe('work-copy');
-  });
-
-  it('numbers further duplicates', () => {
-    expect(
-      tmuxAttachUtil.toCloneSessionName({ sessionName: 'work', sessionNames: ['work-copy'] })
-    ).toBe('work-copy-2');
-    expect(
-      tmuxAttachUtil.toCloneSessionName({ sessionName: 'work', sessionNames: ['work-copy', 'work-copy-2'] })
-    ).toBe('work-copy-3');
-  });
-
-  it('ignores unrelated session names', () => {
-    expect(tmuxAttachUtil.toCloneSessionName({ sessionName: 'work', sessionNames: ['other-copy'] })).toBe(
-      'work-copy'
+  it('numbers the first clone of a session without a number', () => {
+    expect(tmuxAttachUtil.toCloneSessionName({ sessionName: 'work', sessionNames: [] })).toBe('work-01');
+    expect(tmuxAttachUtil.toCloneSessionName({ sessionName: 'my-work', sessionNames: ['my-work'] })).toBe(
+      'my-work-01'
     );
+  });
+
+  it('continues the number run of the source session', () => {
+    expect(
+      tmuxAttachUtil.toCloneSessionName({ sessionName: 'work-01', sessionNames: ['work-01', 'work-02'] })
+    ).toBe('work-03');
+    expect(tmuxAttachUtil.toCloneSessionName({ sessionName: 's-01', sessionNames: ['s-01', 's-02'] })).toBe('s-03');
+  });
+
+  it('takes the smallest free number above the source number', () => {
+    expect(tmuxAttachUtil.toCloneSessionName({ sessionName: 'work', sessionNames: ['work', 'work-01'] })).toBe(
+      'work-02'
+    );
+    expect(
+      tmuxAttachUtil.toCloneSessionName({ sessionName: 'work-01', sessionNames: ['work-01', 'work-03'] })
+    ).toBe('work-02');
+  });
+
+  it('never suggests a number below the source number', () => {
+    expect(
+      tmuxAttachUtil.toCloneSessionName({ sessionName: 'work-05', sessionNames: ['work-01', 'work-02'] })
+    ).toBe('work-06');
+  });
+
+  it('keeps the width of the source number and grows it only when needed', () => {
+    expect(tmuxAttachUtil.toCloneSessionName({ sessionName: 'work-05', sessionNames: [] })).toBe('work-06');
+    expect(tmuxAttachUtil.toCloneSessionName({ sessionName: 'work-9', sessionNames: ['work-9'] })).toBe('work-10');
+  });
+
+  it('treats a digit run without a hyphen as part of the name', () => {
+    expect(tmuxAttachUtil.toCloneSessionName({ sessionName: 'work01', sessionNames: [] })).toBe('work01-01');
+  });
+
+  it('ignores unrelated session names and non-numeric suffixes', () => {
+    expect(tmuxAttachUtil.toCloneSessionName({ sessionName: 'work', sessionNames: ['other-01'] })).toBe('work-01');
+    expect(tmuxAttachUtil.toCloneSessionName({ sessionName: 'work', sessionNames: ['work-7x'] })).toBe('work-01');
   });
 });
 

@@ -1387,29 +1387,29 @@ describe('TerminalScreen sessions drawer', () => {
 
   it('creates a new session with the next default name and closes the drawer', async () => {
     const session = createFakeSession('connected', CONNECT_OPTIONS);
-    session.tmuxSessions = ['s01'];
+    session.tmuxSessions = ['s-01'];
     await renderScreen(session);
     await fireEvent.press(screen.getByRole('button', { name: 'Instances' }));
     await waitFor(() => {
-      expect(screen.getByText('s01')).toBeTruthy();
+      expect(screen.getByText('s-01')).toBeTruthy();
     });
     await openNewSessionPrompt();
     await fireEvent.press(screen.getByText('Create'));
-    expect(session.createdTmuxSessions).toEqual([{ sessionName: 's02', startPath: '' }]);
+    expect(session.createdTmuxSessions).toEqual([{ sessionName: 's-02', startPath: '' }]);
     await waitFor(() => {
-      expect(session.focusedTmuxSessions).toEqual(['s02']);
+      expect(session.focusedTmuxSessions).toEqual(['s-02']);
     });
     expect(session.writes).toEqual([]);
-    expect(screen.queryByText('s01')).toBeNull();
+    expect(screen.queryByText('s-01')).toBeNull();
   });
 
   it('creates a new session with the typed name', async () => {
     const session = createFakeSession('connected', CONNECT_OPTIONS);
-    session.tmuxSessions = ['s01'];
+    session.tmuxSessions = ['s-01'];
     await renderScreen(session);
     await fireEvent.press(screen.getByRole('button', { name: 'Instances' }));
     await waitFor(() => {
-      expect(screen.getByText('s01')).toBeTruthy();
+      expect(screen.getByText('s-01')).toBeTruthy();
     });
     await openNewSessionPrompt();
     await fireEvent.changeText(screen.getByTestId('tmux-new-session-name-input'), 'work');
@@ -1422,30 +1422,30 @@ describe('TerminalScreen sessions drawer', () => {
 
   it('creates a new session in the profile remote path by default', async () => {
     const session = createFakeSession('connected', CONNECT_OPTIONS);
-    session.tmuxSessions = ['s01'];
+    session.tmuxSessions = ['s-01'];
     await renderScreen(session, { ...CONNECT_OPTIONS, remotePath: '/srv/app' });
     await fireEvent.press(screen.getByRole('button', { name: 'Instances' }));
     await waitFor(() => {
-      expect(screen.getByText('s01')).toBeTruthy();
+      expect(screen.getByText('s-01')).toBeTruthy();
     });
     await openNewSessionPrompt();
     expect(screen.getByTestId('tmux-new-session-path-input').props.placeholder).toBe('/srv/app');
     await fireEvent.press(screen.getByText('Create'));
-    expect(session.createdTmuxSessions).toEqual([{ sessionName: 's02', startPath: '/srv/app' }]);
+    expect(session.createdTmuxSessions).toEqual([{ sessionName: 's-02', startPath: '/srv/app' }]);
   });
 
   it('creates a new session with the typed path', async () => {
     const session = createFakeSession('connected', CONNECT_OPTIONS);
-    session.tmuxSessions = ['s01'];
+    session.tmuxSessions = ['s-01'];
     await renderScreen(session);
     await fireEvent.press(screen.getByRole('button', { name: 'Instances' }));
     await waitFor(() => {
-      expect(screen.getByText('s01')).toBeTruthy();
+      expect(screen.getByText('s-01')).toBeTruthy();
     });
     await openNewSessionPrompt();
     await fireEvent.changeText(screen.getByTestId('tmux-new-session-path-input'), '/opt/data');
     await fireEvent.press(screen.getByText('Create'));
-    expect(session.createdTmuxSessions).toEqual([{ sessionName: 's02', startPath: '/opt/data' }]);
+    expect(session.createdTmuxSessions).toEqual([{ sessionName: 's-02', startPath: '/opt/data' }]);
   });
 
   it('fills the new session path from the folder browser', async () => {
@@ -1961,7 +1961,7 @@ describe('TerminalScreen instance management', () => {
     alertSpy.mockRestore();
   });
 
-  it('clones a tmux session from the session menu under a copied name', async () => {
+  it('clones a tmux session from the session menu under the next number of its name', async () => {
     const sessionA = createFakeSession('connected', CONNECT_OPTIONS);
     sessionA.tmuxSessions = ['work'];
     const registry = createLazyRegistry(
@@ -1979,9 +1979,9 @@ describe('TerminalScreen instance management', () => {
     await fireEvent.press(screen.getByTestId(`servers-drawer-session-menu-${PROFILE_ID}-work`));
     await fireEvent.press(screen.getByTestId(`servers-drawer-clone-${PROFILE_ID}-work`));
 
-    expect(sessionA.clonedTmuxSessions).toEqual([{ nextSessionName: 'work-copy', sessionName: 'work' }]);
+    expect(sessionA.clonedTmuxSessions).toEqual([{ nextSessionName: 'work-01', sessionName: 'work' }]);
     await waitFor(() => {
-      expect(screen.getByText('work-copy')).toBeTruthy();
+      expect(screen.getByText('work-01')).toBeTruthy();
     });
     expect(screen.getByTestId('servers-drawer')).toBeTruthy();
   });

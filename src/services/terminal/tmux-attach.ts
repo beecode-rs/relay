@@ -1,7 +1,9 @@
 import { constant } from '@/constants/constant';
 
 const SAFE_WORD_PATTERN = /^[A-Za-z0-9_@%+=,.:-]+$/;
-const DEFAULT_SESSION_NAME_PATTERN = /^s(\d+)$/;
+const DEFAULT_SESSION_NAME_PATTERN = /^s-(\d+)$/;
+const TRAILING_NUMBER_PATTERN = /-(\d+)$/;
+const WHOLE_NUMBER_PATTERN = /^\d+$/;
 const FOCUS_SWITCHED_MARKER = 'tmux-focus=switched';
 const FOCUS_DETACHED_MARKER = 'tmux-focus=detached';
 const DETACH_DETACHED_MARKER = 'tmux-detach=detached';
@@ -35,7 +37,7 @@ export const tmuxAttachUtil = {
     const preferredSessionClause = tmuxAttachUtil._toPreferredSessionClause(params.preferredSessionName);
     const startDirClause = tmuxAttachUtil._toStartDirClause(params.startPath);
 
-    return `${constant.tmux.pathPrelude} ${preferredSessionClause}tmux attach-session 2>/dev/null || tmux new-session -A -s s01${startDirClause}`;
+    return `${constant.tmux.pathPrelude} ${preferredSessionClause}tmux attach-session 2>/dev/null || tmux new-session -A -s ${tmuxAttachUtil.toNextSessionName({ sessionNames: [] })}${startDirClause}`;
   },
 
   toAttachSessionCommand(params: { sessionName: string }): string {
@@ -187,7 +189,7 @@ export const tmuxAttachUtil = {
       return Math.max(accumulator, Number.parseInt(match[1], 10));
     }, 0);
 
-    return `s${String(maxNumber + 1).padStart(2, '0')}`;
+    return `s-${String(maxNumber + 1).padStart(2, '0')}`;
   },
 
   // tmux has no native clone; a clone is a new session started in the source
@@ -206,16 +208,39 @@ export const tmuxAttachUtil = {
     return firstLine ?? null;
   },
 
+  // Same rule as Tmux Companion, so both apps name clones of one session
+  // identically: a clone continues the source's number run behind a hyphen
+  // (work -> work-01, work-01 -> work-02) and takes the smallest free number
+  // from the source's number + 1 up. A digit run counts as a number only when a
+  // hyphen introduces it, so cloning work01 gives work01-01.
   toCloneSessionName(params: { sessionName: string; sessionNames: string[] }): string {
-    const baseName = `${params.sessionName}-copy`;
-    let candidateName = baseName;
-    let copyIndex = 2;
-    while (params.sessionNames.includes(candidateName)) {
-      candidateName = `${baseName}-${String(copyIndex)}`;
-      copyIndex += 1;
-    }
+    const match = TRAILING_NUMBER_PATTERN.exec(params.sessionName);
+    const trailingNumber = match?.[1] ?? '';
+    const familyPrefix = `${params.sessionName.slice(0, match?.index ?? params.sessionName.length)}-`;
+    const startNumber = (Number.parseInt(trailingNumber, 10) || 0) + 1;
+    const minWidth = trailingNumber.length || 2;
+    const takenNumbers = params.sessionNames
+      .filter((name) => {
+        return name.startsWith(familyPrefix) && WHOLE_NUMBER_PATTERN.test(name.slice(familyPrefix.length));
+      })
+      .map((name) => {
+        return Number.parseInt(name.slice(familyPrefix.length), 10);
+      })
+      .filter((takenNumber) => {
+        return takenNumber >= startNumber;
+      })
+      .sort((left, right) => {
+        return left - right;
+      });
+    const nextNumber = takenNumbers.reduce((candidate, takenNumber) => {
+      if (takenNumber > candidate) {
+        return candidate;
+      }
 
-    return candidateName;
+      return takenNumber + 1;
+    }, startNumber);
+
+    return `${familyPrefix}${String(nextNumber).padStart(minWidth, '0')}`;
   },
 
   // Dropped mobile connections leave zombie tmux clients behind (sshd holds the

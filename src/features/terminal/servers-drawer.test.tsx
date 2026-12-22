@@ -329,7 +329,7 @@ describe('ServersDrawer new session prompt', () => {
     const props = createProps();
     const view = await openServerMenu(props, 'profile-b');
     await fireEvent.press(view.getByTestId('servers-drawer-new-session-profile-b'));
-    expect(view.getByTestId('tmux-new-session-name-input').props.placeholder).toBe('s01');
+    expect(view.getByTestId('tmux-new-session-name-input').props.placeholder).toBe('s-01');
     expect(view.getByTestId('tmux-new-session-path-input').props.placeholder).toBe('/opt/data');
   });
 
@@ -349,7 +349,7 @@ describe('ServersDrawer new session prompt', () => {
     const view = await openServerMenu(props, 'profile-a');
     await fireEvent.press(view.getByTestId('servers-drawer-new-session-profile-a'));
     await fireEvent.press(view.getByText('Create'));
-    expect(onCreateSession).toHaveBeenCalledWith('profile-a', 's01', '/srv/app');
+    expect(onCreateSession).toHaveBeenCalledWith('profile-a', 's-01', '/srv/app');
   });
 
   it('hides the browse button without a browse session', async () => {

@@ -9,7 +9,7 @@ Anything an app *types into an interactive shell* becomes shell history. Relay u
 ```
 PATH=/home/linuxbrew/.linuxbrew/bin:...; relay_tmux_exe=$(readlink "/proc/$(pgrep ...)"); ... > "$HOME/.cmh-tmux-sessions"
 echo __cmh_shell_"done"__
-tmux attach-session -t my-session 2>/dev/null || tmux attach-session 2>/dev/null || tmux new-session -A -s s01 -c '/Users/milos'
+tmux attach-session -t my-session 2>/dev/null || tmux attach-session 2>/dev/null || tmux new-session -A -s s-01 -c '/Users/milos'
 ```
 
 The fix has two halves: prefer channels that never touch an interactive shell at all, and make the few commands that must be typed invisible to history.
