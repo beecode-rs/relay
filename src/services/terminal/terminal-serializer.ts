@@ -49,6 +49,11 @@ export const createScrollbackCache = (): ScrollbackCache => {
   };
 };
 
+// No terminal has zero columns, so the next serialization rebuilds the cache.
+export const invalidateScrollbackCache = (cache: ScrollbackCache): void => {
+  cache.cols = 0;
+};
+
 type CellStyle = Omit<StyledSegment, 'text'>;
 
 const hexColorOf = (rgb: number): string => {

@@ -1,3 +1,6 @@
+import { AppState } from 'react-native';
+import type { AppStateStatus } from 'react-native';
+
 import { BlinkStore } from '@/features/terminal/use-blink-phase';
 
 describe('BlinkStore', () => {
@@ -37,5 +40,40 @@ describe('BlinkStore', () => {
     jest.advanceTimersByTime(1200);
 
     expect(store.getIsOn()).toBe(false);
+  });
+
+  it('stops while the app is not active and resumes when it returns', () => {
+    const remove = jest.fn();
+    let changeAppState: (state: AppStateStatus) => void = () => {
+      return;
+    };
+    const addEventListener = jest.spyOn(AppState, 'addEventListener').mockImplementation((_type, handler) => {
+      changeAppState = handler as (state: AppStateStatus) => void;
+
+      return { remove };
+    });
+    const store = new BlinkStore(600);
+    const listener = jest.fn();
+    const unsubscribe = store.subscribe(listener);
+    jest.advanceTimersByTime(600);
+
+    changeAppState('background');
+
+    expect(jest.getTimerCount()).toBe(0);
+    expect(store.getIsOn()).toBe(false);
+    expect(listener).toHaveBeenCalledTimes(2);
+
+    changeAppState('active');
+    changeAppState('active');
+    jest.advanceTimersByTime(600);
+
+    expect(jest.getTimerCount()).toBe(1);
+    expect(store.getIsOn()).toBe(true);
+
+    unsubscribe();
+
+    expect(remove).toHaveBeenCalledTimes(1);
+    expect(jest.getTimerCount()).toBe(0);
+    addEventListener.mockRestore();
   });
 });

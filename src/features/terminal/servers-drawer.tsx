@@ -12,9 +12,9 @@ import { drawerMenuPositionUtil } from '@/features/terminal/drawer-menu-position
 import type { DrawerMenuRect, DrawerMenuSize } from '@/features/terminal/drawer-menu-position-util';
 import { SessionDotLegend } from '@/features/terminal/session-dot-legend';
 import { SessionStatusDot } from '@/features/terminal/session-status-dot';
+import type { SessionDotState } from '@/features/terminal/session-status-dot-util';
 import type { RemoteBrowseSession } from '@/services/terminal/remote-browse';
 import { tmuxAttachUtil } from '@/services/terminal/tmux-attach';
-import type { TmuxSessionStatus } from '@/services/terminal/tmux-session-status';
 
 const DRAWER_WIDTH = 288;
 const BACKDROP_COLOR = 'rgba(0,0,0,0.5)';
@@ -65,7 +65,7 @@ export type ServersDrawerServer = {
   isLoading: boolean;
   listError: string | null;
   // Session status dots keyed by session name, from the status poll.
-  sessionStatuses?: Record<string, TmuxSessionStatus>;
+  sessionStatuses?: Record<string, SessionDotState>;
 };
 
 export type ServersDrawerProps = {

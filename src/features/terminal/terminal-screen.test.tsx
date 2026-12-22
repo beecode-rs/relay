@@ -104,6 +104,7 @@ type FakeSession = TerminalScreenSession & {
   createdTmuxSessions: { sessionName: string; startPath?: string }[];
   detachedTmuxCount: number;
   dismissedTmuxPromptCount: number;
+  emitOutput(): void;
   emitState(state: TerminalSessionState): void;
   endedCount: number;
   focusedTmuxSessions: string[];
@@ -112,6 +113,7 @@ type FakeSession = TerminalScreenSession & {
   listTmuxSessionsCalls: number;
   paneDocument: TmuxPaneDocument | null;
   pollTmuxSessionStatusesCalls: { isDisplayed: boolean }[];
+  readTmuxSessionsCalls: number;
   rejectedHostKeyCount: number;
   tmuxStatuses: TmuxSessionStatus[] | null;
   remoteDirectories: string[];
@@ -122,6 +124,7 @@ type FakeSession = TerminalScreenSession & {
   tmuxCurrentSessionName: string | null;
   tmuxListError: string | null;
   tmuxSessions: string[];
+  verifyConnectionCalls: number;
   writes: string[];
 };
 
@@ -140,6 +143,7 @@ const createFakeSession = (
   isTmuxAttached = false,
 ): FakeSession => {
   const listeners = new Set<(state: TerminalSessionState) => void>();
+  const outputListeners = new Set<() => void>();
   const tracked = { live: liveProfile ?? null, state: { status: initialStatus ?? 'idle' } as TerminalSessionState };
   return {
     acceptHostKey() {
@@ -153,8 +157,31 @@ const createFakeSession = (
       return this.paneDocument;
     },
     paneDocument: null as TmuxPaneDocument | null,
-    drainPendingOutput: () => {
-      return null;
+    emitOutput() {
+      outputListeners.forEach((listener) => {
+        listener();
+      });
+    },
+    subscribeOutput: (listener: () => void) => {
+      outputListeners.add(listener);
+
+      return () => {
+        outputListeners.delete(listener);
+      };
+    },
+    readTmuxSessionsCalls: 0,
+    async readTmuxSessions() {
+      this.readTmuxSessionsCalls += 1;
+
+      return {
+        kind: 'sessions' as const,
+        currentSessionName: this.tmuxCurrentSessionName,
+        sessionNames: this.tmuxSessions,
+      };
+    },
+    verifyConnectionCalls: 0,
+    async verifyConnection() {
+      this.verifyConnectionCalls += 1;
     },
     emitState(state) {
       tracked.state = state;
@@ -1162,7 +1189,10 @@ describe('TerminalScreen session status dots', () => {
       const callsBefore = session.pollTmuxSessionStatusesCalls.length;
 
       await act(async () => {
-        jest.advanceTimersByTime(constant.tmux.sessionStatus.pollIntervalMs * 2);
+        jest.advanceTimersByTime(constant.tmux.sessionStatus.pollIntervalClosedMs);
+      });
+      await act(async () => {
+        jest.advanceTimersByTime(constant.tmux.sessionStatus.pollIntervalClosedMs);
       });
 
       expect(session.pollTmuxSessionStatusesCalls.length).toBeGreaterThanOrEqual(callsBefore + 2);
@@ -1521,6 +1551,30 @@ describe('TerminalScreen multiple servers', () => {
 
     return { ...renderResult, sessionNamesById };
   };
+
+  it('probes the displayed server last on resume, so it is not swapped for another dead one', async () => {
+    const appStateListeners = captureAppStateListeners();
+    const probeOrder: string[] = [];
+    const sessionA = createFakeSession('connected', CONNECT_OPTIONS);
+    const sessionB = createFakeSession('connected', CONNECT_OPTIONS_B);
+    sessionA.verifyConnection = async () => {
+      probeOrder.push('A');
+    };
+    sessionB.verifyConnection = async () => {
+      probeOrder.push('B');
+    };
+    await renderTwoServers(sessionA, sessionB);
+
+    for (const state of ['background', 'active'] as const) {
+      await act(async () => {
+        [...appStateListeners].forEach((listener) => {
+          listener(state);
+        });
+      });
+    }
+
+    expect(probeOrder).toEqual(['B', 'A']);
+  });
 
   it('shows every connected server group with its sessions in the drawer', async () => {
     const sessionA = createFakeSession('connected', CONNECT_OPTIONS);
@@ -1983,6 +2037,7 @@ describe('TerminalScreen last tmux session memory', () => {
     await waitFor(() => {
       expect(sessionNamesById.get(PROFILE_ID)).toBe('play');
     });
+    expect(session.readTmuxSessionsCalls).toBe(1);
   });
 
   it('saves the newly created session once it is focused', async () => {
@@ -2030,6 +2085,57 @@ describe('TerminalScreen last tmux session memory', () => {
     });
 
     expect(sessionNamesById.get(PROFILE_ID)).toBe('work');
+  });
+});
+
+describe('TerminalScreen app lifecycle', () => {
+  const originalState = AppState.currentState;
+
+  afterEach(() => {
+    AppState.currentState = originalState;
+    jest.restoreAllMocks();
+  });
+
+  const emitAppState = async (listeners: ((state: AppStateStatus) => void)[], state: AppStateStatus) => {
+    AppState.currentState = state;
+    await act(async () => {
+      [...listeners].forEach((listener) => {
+        listener(state);
+      });
+    });
+  };
+
+  it('probes the connection when the app returns from the background, not from inactive', async () => {
+    const appStateListeners = captureAppStateListeners();
+    const session = createFakeSession('connected', CONNECT_OPTIONS);
+    await renderScreen(session);
+
+    await emitAppState(appStateListeners, 'inactive');
+    await emitAppState(appStateListeners, 'active');
+    expect(session.verifyConnectionCalls).toBe(0);
+
+    await emitAppState(appStateListeners, 'background');
+    await emitAppState(appStateListeners, 'active');
+    expect(session.verifyConnectionCalls).toBe(1);
+  });
+
+  it('draws nothing in the background and catches up once on return', async () => {
+    const appStateListeners = captureAppStateListeners();
+    const session = createFakeSession('connected', CONNECT_OPTIONS);
+    await renderScreen(session);
+    await emitAppState(appStateListeners, 'background');
+    const snapshotSpy = jest.spyOn(session, 'snapshot');
+
+    await act(async () => {
+      session.emitOutput();
+      await new Promise((resolve) => {
+        setTimeout(resolve, constant.terminal.refreshIntervalMs * 2);
+      });
+    });
+    expect(snapshotSpy).not.toHaveBeenCalled();
+
+    await emitAppState(appStateListeners, 'active');
+    expect(snapshotSpy).toHaveBeenCalled();
   });
 });
 

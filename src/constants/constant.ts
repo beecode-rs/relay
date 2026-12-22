@@ -16,6 +16,8 @@ export const constant = {
     sentinel: '\u200b',
   },
   server: {
+    // No answer to the resume probe for this long means the connection died.
+    connectionProbeTimeoutMs: 5000,
     defaultPort: 22,
   },
   terminal: {
@@ -48,6 +50,11 @@ export const constant = {
       max: 200,
       min: 4,
     },
+    // Streaming output refreshes the screen at most once per this window.
+    refreshIntervalMs: 32,
+    // Rows are rendered in memoised groups of this many lines, so unchanged
+    // scrollback is skipped as a group.
+    rowsPerChunk: 50,
     selection: {
       // tmux history rows captured above the visible pane when a selection
       // starts; the cap bounds the exec payload and the scratch emulator.
@@ -78,12 +85,20 @@ export const constant = {
       bellPulseMs: 15000,
       // Blink toggle rate; a timer toggles two fixed styles instead of
       // animating a color, which would repaint every frame.
-      blinkIntervalMs: 600,
+      blinkIntervalMs: 1000,
       // No output for this long, and nothing running, makes a session idle.
       idleMs: 300000,
       // A session must work at least this long to be marked finished later.
       minWorkingMs: 2000,
-      // Every connected server is polled this often while the app is active.
+      // A server with nothing working is polled at the slowest rate after this
+      // many polls in a row changed nothing.
+      pollBackoffAfterUnchangedCount: 3,
+      // Servers due within this window share one wakeup of the radio.
+      pollCoalesceMs: 250,
+      // Poll rates per connected server while the app is active: the drawer is
+      // open, it is closed, and it is closed over a quiet server.
+      pollIntervalBackoffMs: 15000,
+      pollIntervalClosedMs: 5000,
       pollIntervalMs: 2000,
       // The remote process tree (`ps`) is sampled at most this often.
       processTreeSampleMs: 10000,

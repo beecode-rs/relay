@@ -163,6 +163,24 @@ describe('serializeTerminal', () => {
     expect(updatedSnapshot.firstLine).toBe(0);
   });
 
+  // TerminalView skips unchanged scrollback by row reference, so the cache must
+  // hand out the same row objects for as long as a line stays in history.
+  it('keeps scrollback row references across a viewport write and an appended line', async () => {
+    const terminal = await createWrittenTerminal('one\r\ntwo\r\nthree\r\nfour', { cols: 80, rows: 2 });
+    const cache = createScrollbackCache();
+    const initialSnapshot = serializeTerminal(terminal, cache);
+    await writeMore(terminal, '!');
+    const rewrittenSnapshot = serializeTerminal(terminal, cache);
+    expect(rewrittenSnapshot.rows[3]?.segments[0]?.text).toBe('four!');
+    expect(rewrittenSnapshot.rows[0]).toBe(initialSnapshot.rows[0]);
+    expect(rewrittenSnapshot.rows[1]).toBe(initialSnapshot.rows[1]);
+    await writeMore(terminal, '\r\nfive');
+    const appendedSnapshot = serializeTerminal(terminal, cache);
+    expect(appendedSnapshot.rows).toHaveLength(5);
+    expect(appendedSnapshot.rows[0]).toBe(initialSnapshot.rows[0]);
+    expect(appendedSnapshot.rows[1]).toBe(initialSnapshot.rows[1]);
+  });
+
   it('rebuilds the cache after the scrollback is erased', async () => {
     const terminal = await createWrittenTerminal('one\r\ntwo\r\nthree', { cols: 80, rows: 2 });
     const cache = createScrollbackCache();
@@ -195,6 +213,7 @@ describe('serializeTerminal', () => {
     expect(shiftedSnapshot.firstLine).toBe(cappedSnapshot.firstLine + 1);
     expect(shiftedSnapshot.rows[0]?.segments[0]?.text).toBe(cappedSnapshot.rows[1]?.segments[0]?.text);
     expect(shiftedSnapshot.rows[1001]?.segments[0]?.text).toBe('m-new');
+    expect(shiftedSnapshot.rows[0]).toBe(cappedSnapshot.rows[1]);
   });
 
   it('excludes scrollback while the alternate buffer is active', async () => {

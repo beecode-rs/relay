@@ -36,6 +36,29 @@ describe('createTerminalEmulator', () => {
     expect(snapshot.rows[0]?.segments[0]?.text).toBe('wide');
   });
 
+  it.each([
+    ['erased scrollback', '\x1b[3J'],
+    ['a full reset', '\x1bc'],
+  ])('drops cached history after %s that outgrew it before the next snapshot', async (_name, erase) => {
+    const emulator = createTerminalEmulator({ cols: 80, rows: 2 });
+    const linesOf = (prefix: string, count: number): string => {
+      return Array.from({ length: count }, (_value, index) => {
+        return `${prefix}${String(index)}`;
+      }).join('\r\n');
+    };
+    await writeAndProcess(emulator, linesOf('old', 10));
+    emulator.snapshotRows();
+
+    await writeAndProcess(emulator, `${erase}\x1b[2J\x1b[H${linesOf('new', 30)}`);
+
+    const texts = emulator.snapshotRows().rows.map((row) => {
+      return row.segments[0]?.text;
+    });
+    expect(texts).not.toContain('old0');
+    expect(texts).toContain('new0');
+    expect(texts).toHaveLength(30);
+  });
+
   it('resets the buffer content', async () => {
     const emulator = createTerminalEmulator({ cols: 80, rows: 24 });
     await writeAndProcess(emulator, 'goodbye');

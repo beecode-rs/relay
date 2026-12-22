@@ -1,6 +1,9 @@
 import { useSyncExternalStore } from 'react';
+import { AppState } from 'react-native';
+import type { AppStateStatus, NativeEventSubscription } from 'react-native';
 
 import { constant } from '@/constants/constant';
+import { appActivityUtil } from '@/hooks/use-is-app-active';
 
 type BlinkListener = () => void;
 
@@ -10,9 +13,10 @@ type BlinkSource = {
 };
 
 // One shared timer flips the phase for every blinking dot. It runs only
-// while at least one dot subscribes, and only subscribed dots re-render, so a
-// steady drawer costs nothing.
+// while at least one dot subscribes and the app is in front, and only
+// subscribed dots re-render, so a steady drawer costs nothing.
 export class BlinkStore {
+  private appStateSubscription: NativeEventSubscription | undefined;
   private intervalId: ReturnType<typeof setInterval> | null = null;
   private isOn = false;
   private readonly listeners = new Set<BlinkListener>();
@@ -26,23 +30,35 @@ export class BlinkStore {
   readonly subscribe = (listener: BlinkListener): (() => void) => {
     this.listeners.add(listener);
     if (this.listeners.size === 1) {
-      this.start();
+      this.appStateSubscription = AppState.addEventListener('change', this.handleAppStateChange);
+      this.handleAppStateChange(AppState.currentState);
     }
 
     return () => {
       this.listeners.delete(listener);
       if (this.listeners.size === 0) {
+        this.appStateSubscription?.remove();
+        this.appStateSubscription = undefined;
         this.stop();
       }
     };
   };
 
+  private readonly handleAppStateChange = (appState: AppStateStatus): void => {
+    if (appActivityUtil.isActive(appState)) {
+      this.start();
+      return;
+    }
+    this.stop();
+  };
+
   private start(): void {
+    if (this.intervalId !== null) {
+      return;
+    }
     this.intervalId = setInterval(() => {
       this.isOn = !this.isOn;
-      this.listeners.forEach((listener) => {
-        listener();
-      });
+      this.notify();
     }, this.intervalMs);
   }
 
@@ -52,7 +68,17 @@ export class BlinkStore {
     }
     clearInterval(this.intervalId);
     this.intervalId = null;
-    this.isOn = false;
+    // Stopped dots show the off phase.
+    if (this.isOn) {
+      this.isOn = false;
+      this.notify();
+    }
+  }
+
+  private notify(): void {
+    this.listeners.forEach((listener) => {
+      listener();
+    });
   }
 }
 

@@ -102,11 +102,12 @@ const isModifierActive = (
   return definition.kind === 'modifier' && definition.modifier === armedModifier;
 };
 
+// The icon shows what a tap will do, not the current keyboard state.
 const keyboardIconNameOf = (isKeyboardVisible: boolean): 'keyboard' | 'keyboard-off' => {
   if (isKeyboardVisible) {
-    return 'keyboard';
+    return 'keyboard-off';
   }
-  return 'keyboard-off';
+  return 'keyboard';
 };
 
 const layerIconNameOf = (

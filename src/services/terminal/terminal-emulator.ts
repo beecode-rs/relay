@@ -2,7 +2,7 @@ import '@/services/terminal/xterm-navigator-shim';
 
 import { Terminal } from '@xterm/headless';
 
-import { createScrollbackCache, serializeTerminal } from '@/services/terminal/terminal-serializer';
+import { createScrollbackCache, invalidateScrollbackCache, serializeTerminal } from '@/services/terminal/terminal-serializer';
 import type { TerminalSnapshot } from '@/services/terminal/terminal-serializer';
 import { terminalUnicodeProvider } from '@/services/terminal/terminal-unicode-provider';
 
@@ -36,6 +36,11 @@ export const createTerminalEmulator = (params: { cols: number; rows: number }): 
   terminal.onScroll(() => {
     if (terminal.buffer.active.type === 'normal') {
       scrollbackCache.scrollEventCount += 1;
+      // A hidden terminal takes no snapshots, so an erased history can grow
+      // past its cached length unseen; catch the shrink when it happens.
+      if (terminal.buffer.active.baseY < scrollbackCache.baseY) {
+        invalidateScrollbackCache(scrollbackCache);
+      }
     }
   });
   return {

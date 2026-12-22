@@ -33,6 +33,9 @@ import type { ServersDrawerServer } from '@/features/terminal/servers-drawer';
 import { TerminalView } from '@/features/terminal/terminal-view';
 import { usePinchFontSize } from '@/features/terminal/use-pinch-font-size';
 import { useTerminalSelection } from '@/features/terminal/use-terminal-selection';
+import { useTerminalSnapshot } from '@/features/terminal/use-terminal-snapshot';
+import { useTmuxStatusPolling } from '@/features/terminal/use-tmux-status-polling';
+import { useIsAppActive } from '@/hooks/use-is-app-active';
 import { serverConnectOptions } from '@/services/connection/connect-options';
 import { serverLastSessionStore } from '@/services/connection/server-last-session-store';
 import type { ServerLastSessionStore } from '@/services/connection/server-last-session-store';
@@ -49,12 +52,10 @@ import type {
   TmuxSessionListResult,
   TmuxPrompt,
 } from '@/services/terminal/terminal-session';
-import type { TerminalSnapshot } from '@/services/terminal/terminal-serializer';
 import { DEFAULT_TERMINAL_PREFERENCE } from '@/services/terminal/terminal-preference';
 import type { FontSizeStepDirection } from '@/services/terminal/terminal-preference';
 import { TerminalPreferenceService } from '@/services/terminal/terminal-preference-service';
 import { tmuxAttachUtil } from '@/services/terminal/tmux-attach';
-import type { TmuxSessionStatus } from '@/services/terminal/tmux-session-status';
 import type { TmuxPaneDocument } from '@/services/terminal/tmux-pane-document';
 import type { SshConnectOptions } from '@/services/terminal/ssh-terminal-types';
 
@@ -67,7 +68,6 @@ export type TerminalScreenSession = Pick<
   | 'currentState'
   | 'detachTmuxSession'
   | 'dismissTmuxPrompt'
-  | 'drainPendingOutput'
   | 'end'
   | 'focusTmuxSession'
   | 'isApplicationCursorKeys'
@@ -78,6 +78,7 @@ export type TerminalScreenSession = Pick<
   | 'listRemoteDirectories'
   | 'listTmuxSessions'
   | 'pollTmuxSessionStatuses'
+  | 'readTmuxSessions'
   | 'rejectHostKey'
   | 'renameTmuxSession'
   | 'resize'
@@ -86,6 +87,8 @@ export type TerminalScreenSession = Pick<
   | 'start'
   | 'status'
   | 'subscribe'
+  | 'subscribeOutput'
+  | 'verifyConnection'
   | 'write'
 >;
 
@@ -135,26 +138,7 @@ type TmuxListingState = {
   error: string | null;
 };
 
-const OUTPUT_TICK_MS = 32;
 const KEYBOARD_REFOCUS_DELAY_MS = 100;
-
-type TmuxStatusesByName = Record<string, TmuxSessionStatus>;
-
-const toStatusesByName = (statuses: TmuxSessionStatus[]): TmuxStatusesByName => {
-  return Object.fromEntries(
-    statuses.map((status) => {
-      return [status.name, status];
-    })
-  );
-};
-
-const EMPTY_SNAPSHOT: TerminalSnapshot = {
-  rows: [],
-  cursor: { x: 0, y: 0 },
-  firstLine: 0,
-  isAlternateBuffer: false,
-  viewportRowCount: 0,
-};
 
 const EMPTY_TMUX_LISTING: TmuxListingState = {
   sessionNames: [],
@@ -308,14 +292,12 @@ export function TerminalScreen({
   const [sessionState, setSessionState] = useState<TerminalSessionState>(() => {
     return { status: 'idle' };
   });
-  const [snapshot, setSnapshot] = useState<TerminalSnapshot>(() => {
-    return EMPTY_SNAPSHOT;
-  });
   const [tmuxListings, setTmuxListings] = useState<Record<string, TmuxListingState>>({});
-  const [tmuxStatuses, setTmuxStatuses] = useState<Record<string, TmuxStatusesByName>>({});
   const [armedModifier, setArmedModifier] = useState<TerminalModifierName | null>(null);
   const [isModifierLocked, setIsModifierLocked] = useState(false);
   const [isDrawerOpen, setIsDrawerOpen] = useState(false);
+  const [isScreenFocused, setIsScreenFocused] = useState(true);
+  const isAppActive = useIsAppActive();
   const [isKeyboardVisible, setIsKeyboardVisible] = useState(false);
   const [keyboardInsetHeight, setKeyboardInsetHeight] = useState(0);
   const [availableSize, setAvailableSize] = useState<TerminalAreaSize | null>(null);
@@ -410,7 +392,12 @@ export function TerminalScreen({
 
   useFocusEffect(
     useCallback(() => {
+      setIsScreenFocused(true);
       void resolveActiveServer();
+
+      return () => {
+        setIsScreenFocused(false);
+      };
     }, [resolveActiveServer])
   );
 
@@ -423,6 +410,18 @@ export function TerminalScreen({
   }, [terminalTarget, activeServerStore]);
 
   const activeSession = terminalTarget?.session ?? null;
+  // The screen stays mounted under Settings and in the background; output that
+  // arrives then only reaches the emulator and is drawn once on return.
+  const snapshot = useTerminalSnapshot({ isVisible: isAppActive && isScreenFocused, session: activeSession });
+  // Every connected server is polled, also while the drawer is closed: a job
+  // that works and goes quiet then must still be seen working to be marked
+  // finished.
+  const { notifyUserInput, statusesByProfileId } = useTmuxStatusPolling({
+    displayedProfileId: terminalTarget?.profileId ?? null,
+    isAppActive,
+    isDrawerOpen,
+    registry,
+  });
 
   // The active server's connection is gone (disconnect or remote close): show
   // the next connected server; otherwise keep the disconnected one so its
@@ -450,13 +449,12 @@ export function TerminalScreen({
     return registry.subscribe(handleRegistryChange);
   }, [registry, terminalTarget]);
 
-  // Reset the terminal view when the active session itself changes; later
+  // Reset the session state when the active session itself changes; later
   // state arrives through the subscription below.
   const [watchedSession, setWatchedSession] = useState<TerminalScreenSession | null>(null);
   if (watchedSession !== activeSession) {
     setWatchedSession(activeSession);
     setSessionState(activeSession?.currentState ?? { status: 'idle' });
-    setSnapshot(activeSession?.snapshot() ?? EMPTY_SNAPSHOT);
   }
 
   useEffect(() => {
@@ -467,30 +465,6 @@ export function TerminalScreen({
       setSessionState(state);
     });
   }, [activeSession]);
-
-  useEffect(() => {
-    const pullOutput = () => {
-      // Background servers keep producing output; drain every batcher so they
-      // do not grow without bound, but only re-render for the active terminal.
-      registry.list().forEach((entry) => {
-        const output = entry.session.drainPendingOutput();
-        if (output === null) {
-          return;
-        }
-        if (entry.session !== activeSession) {
-          return;
-        }
-        setSnapshot(entry.session.snapshot());
-        setTimeout(() => {
-          setSnapshot(entry.session.snapshot());
-        }, 0);
-      });
-    };
-    const timer = setInterval(pullOutput, OUTPUT_TICK_MS);
-    return () => {
-      clearInterval(timer);
-    };
-  }, [registry, activeSession]);
 
   useEffect(() => {
     const showSubscription = Keyboard.addListener('keyboardDidShow', (e: KeyboardEvent) => {
@@ -584,6 +558,7 @@ export function TerminalScreen({
       return count + 1;
     });
     activeSession?.write(sequence);
+    notifyUserInput();
   };
 
   const handleExtraKeysWrite = (sequence: string) => {
@@ -819,8 +794,10 @@ export function TerminalScreen({
       if (terminalTarget === null || activeSession === null || activeSession.status !== 'connected') {
         return;
       }
-      void activeSession.listTmuxSessions().then((result) => {
-        applyTmuxListResult(terminalTarget.profileId, result);
+      void activeSession.readTmuxSessions().then((result) => {
+        if (result !== null) {
+          applyTmuxListResult(terminalTarget.profileId, result);
+        }
       });
     });
     return () => {
@@ -828,64 +805,42 @@ export function TerminalScreen({
     };
   }, [applyTmuxListResult, terminalTarget, activeSession]);
 
-  const applyTmuxStatuses = useCallback((targetProfileId: string, statuses: TmuxSessionStatus[] | null) => {
-    setTmuxStatuses((previous) => {
-      if (statuses === null) {
-        if (previous[targetProfileId] === undefined) {
-          return previous;
-        }
-        const { [targetProfileId]: _dropped, ...rest } = previous;
-
-        return rest;
-      }
-      const next = toStatusesByName(statuses);
-      // Most polls change nothing; keep the same object so the drawer does
-      // not re-render for them.
-      if (JSON.stringify(previous[targetProfileId]) === JSON.stringify(next)) {
-        return previous;
-      }
-
-      return { ...previous, [targetProfileId]: next };
-    });
-  }, []);
-
-  const pollTmuxStatuses = useCallback(() => {
-    registry.list().forEach((entry) => {
-      if (entry.session.status !== 'connected') {
-        applyTmuxStatuses(entry.profileId, null);
+  // A socket that died while the app was in the background stays silent until
+  // the ssh keepalive gives up, up to a minute later, so every connection is
+  // probed on return. iOS also passes through 'inactive' for Control Center
+  // and the like; only a real background visit is worth a probe.
+  const wasInBackgroundRef = useRef(false);
+  useEffect(() => {
+    const subscription = AppState.addEventListener('change', (nextAppState) => {
+      if (nextAppState === 'background') {
+        wasInBackgroundRef.current = true;
         return;
       }
-      const isDisplayed = terminalTargetRef.current?.profileId === entry.profileId;
-      void entry.session.pollTmuxSessionStatuses({ isDisplayed }).then((statuses) => {
-        // A skipped or failed poll keeps the last known dots; only a lost
-        // connection clears them (above).
-        if (statuses !== null) {
-          applyTmuxStatuses(entry.profileId, statuses);
-        }
+      if (nextAppState !== 'active' || !wasInBackgroundRef.current) {
+        return;
+      }
+      wasInBackgroundRef.current = false;
+      // Dead sessions end in probe order. The displayed one goes last, so it
+      // cannot fall back to a server that is about to be found dead as well.
+      const displayedProfileId = terminalTargetRef.current?.profileId;
+      const entries = registry.list();
+      const backgroundEntries = entries.filter((entry) => {
+        return entry.profileId !== displayedProfileId;
+      });
+      const displayedEntries = entries.filter((entry) => {
+        return entry.profileId === displayedProfileId;
+      });
+      [...backgroundEntries, ...displayedEntries].forEach((entry) => {
+        void entry.session.verifyConnection();
       });
     });
-  }, [applyTmuxStatuses, registry]);
-
-  // Every connected server is polled while the app is in the foreground, not
-  // only while the drawer is open: a job that works and goes quiet while the
-  // drawer is closed must still be seen working to be marked finished. Each
-  // poll is one exec over the existing ssh connection.
-  useEffect(() => {
-    const timer = setInterval(() => {
-      if (AppState.currentState === 'background') {
-        return;
-      }
-      pollTmuxStatuses();
-    }, constant.tmux.sessionStatus.pollIntervalMs);
-
     return () => {
-      clearInterval(timer);
+      subscription.remove();
     };
-  }, [pollTmuxStatuses]);
+  }, [registry]);
 
   const handleOpenDrawer = () => {
     setIsDrawerOpen(true);
-    pollTmuxStatuses();
     void reloadProfiles();
     registry.list().forEach((entry) => {
       if (entry.session.status === 'connected') {
@@ -1233,7 +1188,7 @@ export function TerminalScreen({
       defaultPath: profile.remotePath ?? '',
       isLoading: listing.isLoading,
       listError: listing.error,
-      sessionStatuses: tmuxStatuses[profile.id],
+      sessionStatuses: statusesByProfileId[profile.id],
     };
   });
 

@@ -1,3 +1,4 @@
+import { constant } from '@/constants/constant';
 import { createMockSshBridge } from '@/services/terminal/mock-ssh-bridge';
 import type { MockSshBridge } from '@/services/terminal/mock-ssh-bridge';
 import { createTerminalEmulator } from '@/services/terminal/terminal-emulator';
@@ -73,7 +74,7 @@ describe('TerminalSession.start', () => {
     expect(session.status).toBe('connected');
   });
 
-  it('feeds data events into the emulator and the batcher', async () => {
+  it('feeds data events into the emulator', async () => {
     const { bridge, session } = createHarness();
     await session.start(profile);
     bridge.emitData('hello ');
@@ -81,8 +82,6 @@ describe('TerminalSession.start', () => {
     await waitForEmulatorWrites();
     expect(session.snapshot().rows[0]?.segments[0]?.text).toBe('hello world');
     expect(session.snapshot().cursor).toEqual({ x: 11, y: 0 });
-    expect(session.drainPendingOutput()).toBe('hello world');
-    expect(session.drainPendingOutput()).toBeNull();
   });
 
   it('tracks DECCKM from the output stream', async () => {
@@ -1296,5 +1295,276 @@ describe('TerminalSession.pollTmuxSessionStatuses', () => {
     expect((await first)?.map((status) => {
       return status.name;
     })).toEqual(['work', 'play']);
+  });
+});
+
+describe('TerminalSession.subscribeOutput', () => {
+  it('notifies only once the chunk is parsed into the snapshot', async () => {
+    const { bridge, session } = createHarness();
+    await session.start(profile);
+    const seenTexts: (string | undefined)[] = [];
+    session.subscribeOutput(() => {
+      seenTexts.push(session.snapshot().rows[0]?.segments[0]?.text);
+    });
+
+    bridge.emitData('hello');
+
+    expect(seenTexts).toEqual([]);
+    await waitForEmulatorWrites();
+    expect(seenTexts).toEqual(['hello']);
+  });
+
+  it('stops notifying after a listener unsubscribes', async () => {
+    const { bridge, session } = createHarness();
+    await session.start(profile);
+    const listener = jest.fn();
+    const unsubscribe = session.subscribeOutput(listener);
+
+    unsubscribe();
+    bridge.emitData('hello');
+    await waitForEmulatorWrites();
+
+    expect(listener).not.toHaveBeenCalled();
+  });
+
+  it('notifies after a resize without waiting for output', async () => {
+    const { session } = createHarness();
+    await session.start(profile);
+    const listener = jest.fn();
+    session.subscribeOutput(listener);
+
+    session.resize({ cols: 101, rows: 31 });
+
+    expect(listener).toHaveBeenCalledTimes(1);
+  });
+
+  it('ignores the parse of a replaced emulator', async () => {
+    const { bridge, session } = createHarness();
+    await session.start(profile);
+    const listener = jest.fn();
+    session.subscribeOutput(listener);
+
+    bridge.emitData('old');
+    await session.start(profile);
+    await waitForEmulatorWrites();
+
+    expect(listener).not.toHaveBeenCalled();
+  });
+});
+
+describe('TerminalSession.verifyConnection', () => {
+  const TIMEOUT_MS = constant.server.connectionProbeTimeoutMs;
+
+  const createConnectedProbeHarness = async () => {
+    const clock = { nowMs: 1_700_000_000_000 };
+    const bridge = createMockSshBridge();
+    const session = new TerminalSession({
+      port: bridge,
+      createEmulator: createTerminalEmulator,
+      now: () => {
+        return clock.nowMs;
+      },
+    });
+    await session.start(profile);
+    await waitForEmulatorWrites();
+    jest.useFakeTimers();
+    const elapse = async (ms: number): Promise<void> => {
+      clock.nowMs += ms;
+      await jest.advanceTimersByTimeAsync(ms);
+    };
+
+    return { bridge, clock, elapse, session };
+  };
+
+  afterEach(() => {
+    jest.useRealTimers();
+  });
+
+  it('does nothing while not connected', async () => {
+    const { bridge, session } = createHarness();
+
+    await session.verifyConnection();
+
+    expect(bridge.execCalls).toEqual([]);
+    expect(session.status).toBe('idle');
+  });
+
+  it('stays connected when the server replies and clears the timer', async () => {
+    const { bridge, session } = await createConnectedProbeHarness();
+
+    await session.verifyConnection();
+
+    expect(bridge.execCalls[bridge.execCalls.length - 1]).toBe('true');
+    expect(jest.getTimerCount()).toBe(0);
+    expect(session.status).toBe('connected');
+  });
+
+  it('counts a rejected exec as alive', async () => {
+    const { bridge, session } = await createConnectedProbeHarness();
+    bridge.queueExecResult(new Error('exec channel refused'));
+
+    await session.verifyConnection();
+
+    expect(jest.getTimerCount()).toBe(0);
+    expect(session.status).toBe('connected');
+  });
+
+  it('counts shell data received during the probe as alive', async () => {
+    const { bridge, elapse, session } = await createConnectedProbeHarness();
+    bridge.deferNextExec();
+    const probe = session.verifyConnection();
+
+    bridge.emitData('still here');
+    await elapse(TIMEOUT_MS);
+    await probe;
+
+    expect(session.status).toBe('connected');
+  });
+
+  it('closes the session when the timer wins', async () => {
+    const { bridge, elapse, session } = await createConnectedProbeHarness();
+    const controls = bridge.deferNextExec();
+    const probe = session.verifyConnection();
+
+    await elapse(TIMEOUT_MS);
+    await probe;
+    controls.reject(new Error('late failure'));
+
+    expect(session.status).toBe('closed');
+    expect(bridge.disconnectCount).toBe(1);
+  });
+
+  it('ignores the verdict of a superseded probe', async () => {
+    const { bridge, elapse, session } = await createConnectedProbeHarness();
+    bridge.deferNextExec();
+    const controls = bridge.deferNextExec();
+    const older = session.verifyConnection();
+    await elapse(TIMEOUT_MS - 1000);
+    const newer = session.verifyConnection();
+
+    await elapse(1000);
+    await older;
+    controls.resolve({ exitCode: 0, stderr: '', stdout: '' });
+    await newer;
+
+    expect(session.status).toBe('connected');
+  });
+
+  it('is inconclusive when the app was suspended during the probe', async () => {
+    const { bridge, clock, elapse, session } = await createConnectedProbeHarness();
+    bridge.deferNextExec();
+    const probe = session.verifyConnection();
+
+    clock.nowMs += 60_000;
+    await elapse(TIMEOUT_MS);
+    await probe;
+
+    expect(session.status).toBe('connected');
+    expect(bridge.disconnectCount).toBe(0);
+  });
+
+  it('ignores the verdict for a connection that was restarted', async () => {
+    const { bridge, elapse, session } = await createConnectedProbeHarness();
+    bridge.deferNextExec();
+    const probe = session.verifyConnection();
+
+    await session.start(profile);
+    await elapse(TIMEOUT_MS);
+    await probe;
+
+    expect(session.status).toBe('connected');
+  });
+
+  it('ignores the verdict for a connection that already closed', async () => {
+    const { bridge, elapse, session } = await createConnectedProbeHarness();
+    bridge.deferNextExec();
+    const probe = session.verifyConnection();
+
+    bridge.emitError({ code: 'network', message: 'socket reset' });
+    await elapse(TIMEOUT_MS);
+    await probe;
+
+    expect(session.status).toBe('error');
+  });
+});
+
+describe('TerminalSession.readTmuxSessions', () => {
+  const STDOUT = 'S:1:work\nS:1:play\nC:5:/dev/pts/2:play\nC:9:/dev/pts/7:work\n';
+
+  it('lists over one exec with the current session of the attached shell', async () => {
+    const harness = createHarness();
+    const { bridge, session } = harness;
+    await startWithTmuxAttached(harness);
+    bridge.queueExecResult({ exitCode: 0, stderr: '', stdout: STDOUT });
+
+    const result = await session.readTmuxSessions();
+
+    expect(result).toEqual({ kind: 'sessions', currentSessionName: 'work', sessionNames: ['work', 'play'] });
+    expect(bridge.execCalls.slice(1)).toEqual([tmuxStatusUtil.toStatusScript({ isProcessTreeIncluded: false })]);
+    expect(bridge.loginShellCalls).toEqual([]);
+  });
+
+  it('returns null while the attached client is not listed yet', async () => {
+    const harness = createHarness();
+    const { bridge, session } = harness;
+    await startWithTmuxAttached(harness);
+    bridge.queueExecResult({ exitCode: 0, stderr: '', stdout: 'S:1:work\nS:1:play\n' });
+
+    expect(await session.readTmuxSessions()).toBeNull();
+  });
+
+  it('reports no current session while the shell is detached', async () => {
+    const { bridge, session } = createHarness();
+    await session.start(profile, { shouldAttachTmux: false });
+    await waitForEmulatorWrites();
+    bridge.queueExecResult({ exitCode: 0, stderr: '', stdout: STDOUT });
+
+    const result = await session.readTmuxSessions();
+
+    expect(result).toEqual({ kind: 'sessions', currentSessionName: null, sessionNames: ['work', 'play'] });
+    expect(bridge.loginShellCalls).toEqual([]);
+  });
+
+  it('returns null while not connected, when the exec fails and when nothing is listed', async () => {
+    const { bridge, session } = createHarness();
+    expect(await session.readTmuxSessions()).toBeNull();
+    expect(bridge.execCalls).toEqual([]);
+
+    await session.start(profile);
+    await waitForEmulatorWrites();
+    bridge.queueExecResult(new Error('exec channel refused'));
+    expect(await session.readTmuxSessions()).toBeNull();
+
+    bridge.queueExecResult({ exitCode: 0, stderr: '', stdout: '' });
+    expect(await session.readTmuxSessions()).toBeNull();
+    expect(bridge.loginShellCalls).toEqual([]);
+  });
+
+  it('returns null when the connection changed meanwhile', async () => {
+    const { bridge, session } = createHarness();
+    await session.start(profile);
+    await waitForEmulatorWrites();
+    const controls = bridge.deferNextExec();
+    const read = session.readTmuxSessions();
+    await waitForEmulatorWrites();
+
+    await session.start(profile);
+    controls.resolve({ exitCode: 0, stderr: '', stdout: STDOUT });
+
+    expect(await read).toBeNull();
+  });
+
+  it('does not cancel a listing that is in flight', async () => {
+    const { bridge, session } = createHarness();
+    await session.start(profile);
+    await waitForEmulatorWrites();
+    const controls = bridge.deferNextExec();
+    const listing = session.listTmuxSessions();
+    await waitForEmulatorWrites();
+
+    await session.readTmuxSessions();
+    controls.resolve({ exitCode: 0, stderr: '', stdout: 'ts=work\nrc=0\n' });
+
+    expect(await listing).toEqual({ kind: 'sessions', currentSessionName: null, sessionNames: ['work'] });
   });
 });

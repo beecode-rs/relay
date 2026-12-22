@@ -11,7 +11,7 @@ import type {
 
 import { constant } from '@/constants/constant';
 
-import { rowSelectionOf, rowWidthOf } from '@/features/terminal/terminal-selection';
+import { orderedRangeOf, rowSelectionOf, rowWidthOf } from '@/features/terminal/terminal-selection';
 import type {
   TerminalSelectionPosition,
   TerminalSelectionState,
@@ -60,6 +60,16 @@ type TerminalRowProps = TerminalFontProps & {
   selection: TerminalRowSelection | null;
 };
 
+type TerminalRowChunkProps = TerminalFontProps & {
+  composedColumn: number | null;
+  composedText: string | null;
+  cursorColumn: number | null;
+  cursorLine: number | null;
+  firstLine: number;
+  rows: StyledRow[];
+  selection: TerminalSelectionState | null;
+};
+
 const segmentStyleOf = (segment: StyledSegment, font: TerminalFontProps): TextStyle => {
   const foreground = segment.fgColor ?? constant.terminal.fg;
   const background = segment.bgColor ?? constant.terminal.bg;
@@ -105,20 +115,29 @@ const isSameRowSelection = (a: TerminalRowSelection | null, b: TerminalRowSelect
   );
 };
 
+const isSameFont = (a: TerminalFontProps, b: TerminalFontProps): boolean => {
+  return (
+    a.fontFamily === b.fontFamily &&
+    a.boldFontFamily === b.boldFontFamily &&
+    a.fontSize === b.fontSize &&
+    a.lineHeight === b.lineHeight
+  );
+};
+
 const areTerminalRowPropsEqual = (previous: TerminalRowProps, next: TerminalRowProps): boolean => {
-  const isFontUnchanged =
-    previous.fontFamily === next.fontFamily &&
-    previous.boldFontFamily === next.boldFontFamily &&
-    previous.fontSize === next.fontSize &&
-    previous.lineHeight === next.lineHeight;
   if (
-    !isFontUnchanged ||
+    !isSameFont(previous, next) ||
     previous.cursorColumn !== next.cursorColumn ||
     previous.composedColumn !== next.composedColumn ||
     previous.composedText !== next.composedText ||
     !isSameRowSelection(previous.selection, next.selection)
   ) {
     return false;
+  }
+  // Cached scrollback rows keep their reference across snapshots, so most rows
+  // never need the field by field walk below.
+  if (previous.row === next.row) {
+    return true;
   }
   if (previous.row.segments.length !== next.row.segments.length) {
     return false;
@@ -199,6 +218,63 @@ const TerminalRow = memo(function TerminalRow({
   );
 },
 areTerminalRowPropsEqual);
+
+// Rows are compared by reference only: a rebuilt row with equal content costs
+// one chunk render, and the row comparator then still skips it.
+const areTerminalRowChunkPropsEqual = (
+  previous: TerminalRowChunkProps,
+  next: TerminalRowChunkProps
+): boolean => {
+  return (
+    previous.firstLine === next.firstLine &&
+    previous.rows.length === next.rows.length &&
+    isSameFont(previous, next) &&
+    previous.cursorLine === next.cursorLine &&
+    previous.cursorColumn === next.cursorColumn &&
+    previous.composedColumn === next.composedColumn &&
+    previous.composedText === next.composedText &&
+    previous.selection === next.selection &&
+    previous.rows.every((row, index) => {
+      return row === next.rows[index];
+    })
+  );
+};
+
+// A Fragment rather than a wrapper View, so layout, content height and scroll
+// geometry are those of a flat list of rows.
+const TerminalRowChunk = memo(function TerminalRowChunk({
+  composedColumn,
+  composedText,
+  cursorColumn,
+  cursorLine,
+  firstLine,
+  rows,
+  selection,
+  ...font
+}: TerminalRowChunkProps) {
+  return (
+    <>
+      {rows.map((row, index) => {
+        const line = firstLine + index;
+        const isCursorRow = line === cursorLine;
+        const rowSelection =
+          selection === null ? null : rowSelectionOf(selection, line, rowWidthOf(row));
+        return (
+          <TerminalRow
+            {...font}
+            composedColumn={isCursorRow ? composedColumn : null}
+            composedText={isCursorRow ? composedText : null}
+            cursorColumn={isCursorRow ? cursorColumn : null}
+            key={line}
+            row={row}
+            selection={rowSelection}
+          />
+        );
+      })}
+    </>
+  );
+},
+areTerminalRowChunkPropsEqual);
 
 export function TerminalView({
   boldFontFamily,
@@ -818,29 +894,46 @@ export function TerminalView({
     cancelLongPress();
   };
 
-  const visibleRows = snapshot.rows.slice(scrollbackCount);
+  const rowChunks = terminalViewUtil.chunkRowsByLine({
+    firstLine: snapshot.firstLine + scrollbackCount,
+    rows: snapshot.rows.slice(scrollbackCount),
+  });
+  const cursorLine = snapshot.firstLine + snapshot.cursor.y;
+  const selectionRange = selection === null ? null : orderedRangeOf(selection);
 
-  const terminalRows = visibleRows.map((row, y) => {
-    const line = snapshot.firstLine + scrollbackCount + y;
-    const isCursorRow = snapshot.cursor.y - scrollbackCount === y;
-    const cursorColumn = isCursorVisible && isCursorRow ? snapshot.cursor.x : null;
+  // A chunk receives the cursor, composition and selection only when they touch
+  // its lines, so a blinking cursor or a marker drag leaves the other chunks
+  // equal to their previous render.
+  const terminalRows = rowChunks.map((chunk) => {
+    const hasCursor = terminalViewUtil.isChunkOverlappingLines({
+      chunk,
+      fromLine: cursorLine,
+      toLine: cursorLine,
+    });
+    const isSelected =
+      selectionRange !== null &&
+      terminalViewUtil.isChunkOverlappingLines({
+        chunk,
+        fromLine: selectionRange.start.line,
+        toLine: selectionRange.end.line,
+      });
     // The preview belongs on the cursor row even while the caret itself is
     // hidden: the buffered word still sits at the caret column.
-    const rowComposedText = isCursorRow ? composedText : null;
-    const rowSelection =
-      selection === null ? null : rowSelectionOf(selection, line, rowWidthOf(row));
+    const chunkComposedText = hasCursor ? composedText : null;
     return (
-      <TerminalRow
+      <TerminalRowChunk
         boldFontFamily={boldFontFamily}
-        composedColumn={rowComposedText === null ? null : snapshot.cursor.x}
-        composedText={rowComposedText}
-        cursorColumn={cursorColumn}
+        composedColumn={chunkComposedText === null ? null : snapshot.cursor.x}
+        composedText={chunkComposedText}
+        cursorColumn={hasCursor && isCursorVisible ? snapshot.cursor.x : null}
+        cursorLine={hasCursor ? cursorLine : null}
+        firstLine={chunk.firstLine}
         fontFamily={fontFamily}
         fontSize={fontSize}
-        key={line}
+        key={chunk.chunkIndex}
         lineHeight={lineHeight}
-        row={row}
-        selection={rowSelection}
+        rows={chunk.rows}
+        selection={isSelected ? selection : null}
       />
     );
   });

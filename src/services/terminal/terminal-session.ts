@@ -2,7 +2,6 @@ import { constant } from '@/constants/constant';
 import { shellHistoryUtil } from '@/services/ssh/shell-history-util';
 import { CursorModeTracker } from '@/services/terminal/cursor-mode-tracker';
 import { keySequences } from '@/services/terminal/key-sequences';
-import { OutputBatcher } from '@/services/terminal/output-batcher';
 import { remoteBrowseUtil } from '@/services/terminal/remote-browse';
 import { sshTerminalPort } from '@/services/terminal/ssh-terminal-port';
 import type { SshTerminalPort } from '@/services/terminal/ssh-terminal-port';
@@ -53,6 +52,8 @@ export type TerminalSessionListener = (state: TerminalSessionState) => void;
 type ParentPidSample = { parentPids: ReadonlySet<number>; sampledAtMs: number };
 
 const TMUX_SCROLL_FLUSH_DELAY_MS = 120;
+// A probe verdict this far past its timeout means the app was suspended.
+const PROBE_SUSPENDED_MARGIN_MS = 1000;
 const ACTIVE_STATUSES: readonly TerminalSessionStatus[] = [
   'connecting',
   'connected',
@@ -78,12 +79,15 @@ export class TerminalSession {
   private readonly port: SshTerminalPort;
   private readonly createEmulator: TerminalEmulatorFactory;
   private readonly cursorTracker = new CursorModeTracker();
-  private readonly batcher = new OutputBatcher();
+  private readonly outputListeners = new Set<() => void>();
   private portSubscriptions: SshBridgeEventSubscription[] = [];
   private emulator: TerminalEmulator | null = null;
   private profile: SshConnectOptions | null = null;
   private size: { cols: number; rows: number } = constant.terminal.initialSize;
   private connectionAttemptActive = false;
+  private connectionEpoch = 0;
+  private connectionProbeSeq = 0;
+  private receivedChunkCount = 0;
   private tmuxCheckSeq = 0;
   private tmuxAutoAttach: Promise<void> = Promise.resolve();
   private shouldAttachTmux = true;
@@ -94,7 +98,6 @@ export class TerminalSession {
   private tmuxStatusMemory: ReadonlyMap<string, TmuxSessionMemory> = new Map();
   private parentPidSample: ParentPidSample | null = null;
   private isTmuxStatusPollInFlight = false;
-  private tmuxStatusEpoch = 0;
 
   constructor(params: { port?: SshTerminalPort; createEmulator?: TerminalEmulatorFactory; now?: () => number }) {
     this.port = params.port ?? sshTerminalPort;
@@ -235,6 +238,15 @@ export class TerminalSession {
     };
   }
 
+  // Fires once the emulator has parsed a chunk, so a snapshot taken by the
+  // listener already contains it.
+  subscribeOutput(listener: () => void): () => void {
+    this.outputListeners.add(listener);
+    return () => {
+      this.outputListeners.delete(listener);
+    };
+  }
+
   // shouldAttachTmux: false leaves the fresh shell raw (the instance view)
   // instead of auto-attaching tmux right after connect.
   async start(
@@ -246,9 +258,9 @@ export class TerminalSession {
     this.shouldAttachTmux = params.shouldAttachTmux ?? true;
     this.teardownConnection();
     this.cursorTracker.reset();
-    this.batcher.clear();
     this.tmuxAttached = false;
     this.pendingTmuxScrollRows = 0;
+    this.connectionEpoch += 1;
     this.resetTmuxStatus();
     this.emulator = this.createEmulator(this.size);
     this.updateState({ status: 'connecting' });
@@ -335,6 +347,45 @@ export class TerminalSession {
     }
   }
 
+  // The listing for the moment the app is backgrounded: one exec, because a
+  // login shell may not finish before the app is suspended. Unlike
+  // listTmuxSessions it leaves tmuxCheckSeq alone, so it cancels no real
+  // listing. Null means the caller keeps what it has.
+  async readTmuxSessions(): Promise<TmuxSessionListResult | null> {
+    await this.tmuxAutoAttach;
+    if (this.state.status !== 'connected') {
+      return null;
+    }
+    const epoch = this.connectionEpoch;
+    try {
+      const isProcessTreeIncluded = false;
+      const result = await this.port.exec(tmuxStatusUtil.toStatusScript({ isProcessTreeIncluded }));
+      if (epoch !== this.connectionEpoch || this.state.status !== 'connected') {
+        return null;
+      }
+      const { clientRows, sessionRows } = tmuxStatusUtil.parse({ isProcessTreeIncluded, stdout: result.stdout });
+      if (sessionRows.length === 0) {
+        return null;
+      }
+      const ownClient = tmuxStatusUtil.toOwnClient({ clientRows });
+      // The attach command was typed but its client is not up yet: reporting
+      // no current session would make the caller forget the remembered one.
+      if (this.tmuxAttached && ownClient === null) {
+        return null;
+      }
+
+      return {
+        kind: 'sessions',
+        currentSessionName: this.toOwnCurrentSessionName(ownClient?.session ?? null),
+        sessionNames: sessionRows.map((row) => {
+          return row.name;
+        }),
+      };
+    } catch {
+      return null;
+    }
+  }
+
   // Status of every tmux session for the drawer dots. It runs on the exec
   // channel, not in a login shell like listTmuxSessions: a login shell per
   // poll would cost far more and record one history enable line every poll.
@@ -347,11 +398,11 @@ export class TerminalSession {
       return null;
     }
     this.isTmuxStatusPollInFlight = true;
-    const epoch = this.tmuxStatusEpoch;
+    const epoch = this.connectionEpoch;
     try {
       const isProcessTreeIncluded = this.isProcessTreeSampleDue();
       const result = await this.port.exec(tmuxStatusUtil.toStatusScript({ isProcessTreeIncluded }));
-      if (epoch !== this.tmuxStatusEpoch || this.state.status !== 'connected') {
+      if (epoch !== this.connectionEpoch || this.state.status !== 'connected') {
         return null;
       }
       const nowMs = this.now();
@@ -377,7 +428,7 @@ export class TerminalSession {
       return null;
     } finally {
       // A reconnect already cleared the flag for its own polls.
-      if (epoch === this.tmuxStatusEpoch) {
+      if (epoch === this.connectionEpoch) {
         this.isTmuxStatusPollInFlight = false;
       }
     }
@@ -542,6 +593,9 @@ export class TerminalSession {
     this.size = params;
     if (this.emulator !== null) {
       this.emulator.resize(params.cols, params.rows);
+      // A silent program prints nothing after a resize, so the reflowed rows
+      // would otherwise wait for the next output.
+      this.notifyOutput(this.emulator);
     }
     if (this.state.status === 'connected') {
       void this.port.resize(params.cols, params.rows).catch(() => {
@@ -558,6 +612,33 @@ export class TerminalSession {
     this.updateState({ status: 'closed' });
   }
 
+  // Liveness probe for the return to the foreground: a socket that died while
+  // the app was suspended reports nothing by itself. Ends the session only
+  // when a current, unsuspended probe heard nothing at all.
+  async verifyConnection(): Promise<void> {
+    if (this.state.status !== 'connected') {
+      return;
+    }
+    const seq = ++this.connectionProbeSeq;
+    const epoch = this.connectionEpoch;
+    const chunkCount = this.receivedChunkCount;
+    const startedAtMs = this.now();
+    if (await this.isProbeAnswered()) {
+      return;
+    }
+    if (seq !== this.connectionProbeSeq || epoch !== this.connectionEpoch) {
+      return;
+    }
+    if (chunkCount !== this.receivedChunkCount) {
+      return;
+    }
+    const elapsedMs = this.now() - startedAtMs;
+    if (elapsedMs > constant.server.connectionProbeTimeoutMs + PROBE_SUSPENDED_MARGIN_MS) {
+      return;
+    }
+    this.end();
+  }
+
   snapshot(): TerminalSnapshot {
     if (this.emulator === null) {
       return { rows: [], cursor: { x: 0, y: 0 }, firstLine: 0, isAlternateBuffer: false, viewportRowCount: 0 };
@@ -565,8 +646,19 @@ export class TerminalSession {
     return this.emulator.snapshotRows();
   }
 
-  drainPendingOutput(): string | null {
-    return this.batcher.drain();
+  // A rejection (say, the server refusing one more channel) is an answer too:
+  // only silence means the connection is gone.
+  private isProbeAnswered(): Promise<boolean> {
+    return new Promise<boolean>((resolve) => {
+      const timer = setTimeout(() => {
+        resolve(false);
+      }, constant.server.connectionProbeTimeoutMs);
+      const settle = (): void => {
+        clearTimeout(timer);
+        resolve(true);
+      };
+      void this.port.exec('true').then(settle, settle);
+    });
   }
 
   private attachTmuxSessionInShell(params: { sessionName: string }): boolean {
@@ -647,7 +739,6 @@ export class TerminalSession {
   }
 
   private resetTmuxStatus(): void {
-    this.tmuxStatusEpoch += 1;
     this.tmuxStatusMemory = new Map();
     this.parentPidSample = null;
     this.isTmuxStatusPollInFlight = false;
@@ -672,11 +763,25 @@ export class TerminalSession {
   }
 
   private handleData(chunk: string): void {
+    this.receivedChunkCount += 1;
     this.cursorTracker.update(chunk);
-    if (this.emulator !== null) {
-      this.emulator.write(chunk);
+    const emulator = this.emulator;
+    if (emulator === null) {
+      return;
     }
-    this.batcher.enqueue(chunk);
+    emulator.write(chunk, () => {
+      this.notifyOutput(emulator);
+    });
+  }
+
+  private notifyOutput(source: TerminalEmulator): void {
+    // start() replaced the emulator while this chunk was still being parsed.
+    if (source !== this.emulator) {
+      return;
+    }
+    this.outputListeners.forEach((listener) => {
+      listener();
+    });
   }
 
   private handleClosed(): void {

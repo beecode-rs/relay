@@ -14,6 +14,12 @@ export type TerminalRowPiece = {
   segment: StyledSegment;
 };
 
+export type TerminalRowChunkData = {
+  chunkIndex: number;
+  firstLine: number;
+  rows: StyledRow[];
+};
+
 type SelectionRun = {
   kind: SelectionCellKind | null;
   text: string;
@@ -36,6 +42,36 @@ export const terminalViewUtil = {
   // one; selection geometry still measures the original space.
   toDisplayText(text: string): string {
     return text.replace(/ /g, '\u00A0');
+  },
+
+  // Chunk edges sit on multiples of the chunk size in absolute line numbers,
+  // not in row indexes: a row then stays in the same chunk, and so stays
+  // mounted, while it scrolls into history or the top of history is trimmed.
+  chunkRowsByLine(params: { firstLine: number; rows: StyledRow[] }): TerminalRowChunkData[] {
+    const { firstLine, rows } = params;
+    if (rows.length === 0) {
+      return [];
+    }
+    const firstChunkIndex = Math.floor(firstLine / constant.terminal.rowsPerChunk);
+    const lastChunkIndex = Math.floor((firstLine + rows.length - 1) / constant.terminal.rowsPerChunk);
+
+    return Array.from({ length: lastChunkIndex - firstChunkIndex + 1 }, (_unused, offset) => {
+      const chunkIndex = firstChunkIndex + offset;
+      const fromRow = Math.max(0, chunkIndex * constant.terminal.rowsPerChunk - firstLine);
+      const toRow = (chunkIndex + 1) * constant.terminal.rowsPerChunk - firstLine;
+
+      return { chunkIndex, firstLine: firstLine + fromRow, rows: rows.slice(fromRow, toRow) };
+    });
+  },
+
+  isChunkOverlappingLines(params: {
+    chunk: TerminalRowChunkData;
+    fromLine: number;
+    toLine: number;
+  }): boolean {
+    const { chunk, fromLine, toLine } = params;
+
+    return chunk.firstLine <= toLine && fromLine <= chunk.firstLine + chunk.rows.length - 1;
   },
 
   autoScrollDirectionOf(params: {

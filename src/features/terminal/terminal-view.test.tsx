@@ -1749,3 +1749,214 @@ describe('edgeDirectionOf', () => {
     ).toBe(0);
   });
 });
+
+describe('TerminalView row chunks', () => {
+  // Deliberately not a multiple of the chunk size, so chunk edges fall inside
+  // the rows: lines 1050 and 1100 open new chunks.
+  const FIRST_LINE = 1030;
+
+  const buildChunkedRows = (rowCount: number): TerminalSnapshot['rows'] => {
+    return Array.from({ length: rowCount }, (_unused, index) => {
+      return { segments: [segment({ text: `row-${FIRST_LINE + index}` })] };
+    });
+  };
+
+  const buildChunkedSnapshot = (params: {
+    cursorLine: number;
+    cursorX?: number;
+    rows: TerminalSnapshot['rows'];
+  }): TerminalSnapshot => {
+    const { cursorLine, cursorX = 0, rows } = params;
+    return {
+      cursor: { x: cursorX, y: cursorLine - FIRST_LINE },
+      firstLine: FIRST_LINE,
+      isAlternateBuffer: false,
+      rows,
+      viewportRowCount: 10,
+    };
+  };
+
+  // A chunk maps over its rows exactly once per render and its comparator does
+  // not, so a spy on that map tells which chunks rendered.
+  const spyOnChunkRenders = () => {
+    const chunkRowsByLine = terminalViewUtil.chunkRowsByLine;
+    const renderedFirstLines: number[] = [];
+    const spy = jest.spyOn(terminalViewUtil, 'chunkRowsByLine').mockImplementation((params) => {
+      return chunkRowsByLine(params).map((chunk) => {
+        const rows = [...chunk.rows];
+        const map = rows.map.bind(rows);
+        rows.map = <T,>(callback: Parameters<typeof map<T>>[0]) => {
+          renderedFirstLines.push(chunk.firstLine);
+          return map(callback);
+        };
+        return { ...chunk, rows };
+      });
+    });
+    return {
+      restore: () => {
+        spy.mockRestore();
+      },
+      take: (): number[] => {
+        return renderedFirstLines.splice(0);
+      },
+    };
+  };
+
+  it('renders every row once and in order across chunk boundaries', async () => {
+    const rows = buildChunkedRows(90);
+    await render(
+      <TerminalView
+        isCursorVisible={false}
+        snapshot={buildChunkedSnapshot({ cursorLine: 1119, rows })}
+        {...FONT}
+      />
+    );
+    const renderedTexts = screen.getAllByText(/^row-/).map((node) => {
+      return node.props.children;
+    });
+    expect(renderedTexts).toEqual(
+      rows.map((row) => {
+        return row.segments[0]?.text;
+      })
+    );
+  });
+
+  it('draws the cursor on the first row of a later chunk', async () => {
+    await render(
+      <TerminalView
+        isCursorVisible
+        snapshot={buildChunkedSnapshot({ cursorLine: 1050, rows: buildChunkedRows(90) })}
+        {...FONT}
+      />
+    );
+    expect(screen.getByText('r').props.style.backgroundColor).toBe(constant.terminal.fg);
+    expect(screen.getByText('ow-1050')).toBeTruthy();
+    expect(screen.getByText('row-1049')).toBeTruthy();
+  });
+
+  it('splices the composing word into the last row of a chunk while the caret is hidden', async () => {
+    await render(
+      <TerminalView
+        composedText="zz"
+        isCursorVisible={false}
+        snapshot={buildChunkedSnapshot({ cursorLine: 1049, cursorX: 4, rows: buildChunkedRows(90) })}
+        {...FONT}
+      />
+    );
+    expect(screen.getByText('zz')).toBeTruthy();
+    expect(screen.getByText('1049')).toBeTruthy();
+    expect(screen.getByText('row-1050')).toBeTruthy();
+  });
+
+  it('highlights a selection that spans two chunks', async () => {
+    await render(
+      <TerminalView
+        isCursorVisible={false}
+        selection={selectionState(position(1048, 4), position(1051, 1))}
+        snapshot={buildChunkedSnapshot({ cursorLine: 1119, rows: buildChunkedRows(90) })}
+        {...FONT}
+      />
+    );
+    expect(screen.getByText('row-1047').props.style.backgroundColor).toBe(constant.terminal.bg);
+    expect(screen.getByText('048').props.style.backgroundColor).toBe(constant.terminal.selection.bg);
+    expect(screen.getByText('row-1049').props.style.backgroundColor).toBe(constant.terminal.selection.bg);
+    expect(screen.getByText('row-1050').props.style.backgroundColor).toBe(constant.terminal.selection.bg);
+    expect(screen.getByText('w-1051').props.style.backgroundColor).toBe(constant.terminal.bg);
+    expect(screen.getByText('row-1052').props.style.backgroundColor).toBe(constant.terminal.bg);
+  });
+
+  it('renders only the chunk holding the rebuilt viewport and the cursor', async () => {
+    const rows = buildChunkedRows(90);
+    const renders = spyOnChunkRenders();
+    const view = await render(
+      <TerminalView
+        isCursorVisible
+        snapshot={buildChunkedSnapshot({ cursorLine: 1119, rows })}
+        {...FONT}
+      />
+    );
+    expect(renders.take()).toEqual([1030, 1050, 1100]);
+
+    const rebuiltRows = [...rows.slice(0, -10), ...buildChunkedRows(90).slice(-10)];
+    await view.rerender(
+      <TerminalView
+        isCursorVisible
+        snapshot={buildChunkedSnapshot({ cursorLine: 1119, rows: rebuiltRows })}
+        {...FONT}
+      />
+    );
+    expect(renders.take()).toEqual([1100]);
+
+    await view.rerender(
+      <TerminalView
+        isCursorVisible={false}
+        snapshot={buildChunkedSnapshot({ cursorLine: 1119, rows: rebuiltRows })}
+        {...FONT}
+      />
+    );
+    expect(renders.take()).toEqual([1100]);
+    renders.restore();
+  });
+
+  it('renders only the chunks a selection touches or leaves', async () => {
+    const snapshot = buildChunkedSnapshot({ cursorLine: 1119, rows: buildChunkedRows(90) });
+    const renders = spyOnChunkRenders();
+    const view = await render(
+      <TerminalView isCursorVisible={false} snapshot={snapshot} {...FONT} />
+    );
+    renders.take();
+
+    await view.rerender(
+      <TerminalView
+        isCursorVisible={false}
+        selection={selectionState(position(1048, 0), position(1051, 1))}
+        snapshot={snapshot}
+        {...FONT}
+      />
+    );
+    expect(renders.take()).toEqual([1030, 1050]);
+
+    await view.rerender(
+      <TerminalView
+        isCursorVisible={false}
+        selection={selectionState(position(1048, 0), position(1049, 1))}
+        snapshot={snapshot}
+        {...FONT}
+      />
+    );
+    expect(renders.take()).toEqual([1030, 1050]);
+    expect(screen.getByText('row-1051').props.style.backgroundColor).toBe(constant.terminal.bg);
+    renders.restore();
+  });
+
+  it('renders only the first chunk when rows are trimmed from the top', async () => {
+    const rows = buildChunkedRows(90);
+    const renders = spyOnChunkRenders();
+    const view = await render(
+      <TerminalView
+        isCursorVisible
+        snapshot={buildChunkedSnapshot({ cursorLine: 1119, rows })}
+        {...FONT}
+      />
+    );
+    renders.take();
+
+    await view.rerender(
+      <TerminalView
+        isCursorVisible
+        snapshot={{
+          ...buildChunkedSnapshot({ cursorLine: 1119, rows }),
+          cursor: { x: 0, y: 86 },
+          firstLine: FIRST_LINE + 3,
+          rows: rows.slice(3),
+        }}
+        {...FONT}
+      />
+    );
+    expect(renders.take()).toEqual([1033]);
+    expect(screen.queryByText('row-1032')).toBeNull();
+    expect(screen.getByText('row-1033')).toBeTruthy();
+    expect(screen.getByText('ow-1119')).toBeTruthy();
+    renders.restore();
+  });
+});
