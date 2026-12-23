@@ -16,6 +16,21 @@ The script pushes to the `github` remote when one exists, otherwise `origin`. If
 git remote add github git@github.com:beecode-rs/relay.git
 ```
 
+## iOS build runner
+
+The iOS job runs on the organization's self-hosted Mac (label `beecode-mac`),
+shared by the `beecode-rs` apps. Start it before releasing and stop it with
+`Ctrl+C` once the runs finish:
+
+```bash
+cd ~/actions-runner && ./run.sh
+```
+
+It runs one job at a time. While it is offline the job stays queued (GitHub
+cancels it after 24 hours). To build without the Mac, run the workflow manually
+and pick a hosted label in the `ios_runner` input; tag pushes always use
+`beecode-mac`.
+
 ## One-time Android signing setup
 
 CI signs release APKs with a keystore kept in GitHub secrets. Generate it once and keep the original safe (it is gitignored via `*.jks`) — without it, future releases cannot install as updates over existing installs:
