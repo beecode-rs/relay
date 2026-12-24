@@ -8,7 +8,18 @@ import {
   ExtraKeysRow,
 } from '@/features/terminal/extra-keys-row';
 import type { ExtraKeysRowProps } from '@/features/terminal/extra-keys-row';
+import type { ArmedModifier, ArmedModifiers, TerminalModifierName } from '@/features/terminal/modifier-input';
 import type { TerminalSelectionState } from '@/features/terminal/terminal-selection';
+
+const NO_ARMED_MODIFIERS: ArmedModifiers = [];
+
+const oneShot = (modifier: TerminalModifierName): ArmedModifier => {
+  return { isSticky: false, modifier };
+};
+
+const sticky = (modifier: TerminalModifierName): ArmedModifier => {
+  return { isSticky: true, modifier };
+};
 
 type SelectionSpies = {
   onSelectionAccept: jest.Mock;
@@ -38,13 +49,12 @@ const buildRow = (
 ): ReactElement => {
   return (
     <ExtraKeysRow
-      armedModifier={null}
+      armedModifiers={NO_ARMED_MODIFIERS}
       isSelectionAcceptable
       isApplicationCursorMode={false}
       isConnected
       isKeyboardVisible
       isLandscape={false}
-      isModifierLocked={false}
       onModifierLongPress={spies.onModifierLongPress}
       onModifierTap={spies.onModifierTap}
       onModifierUsed={spies.onModifierUsed}
@@ -110,7 +120,7 @@ describe('ExtraKeysRow', () => {
     await renderRow();
     expect(EXTRA_KEY_LABELS).toEqual([
       'ESC',
-      '~',
+      'SHIFT',
       '/',
       '-',
       'HOME',
@@ -118,9 +128,9 @@ describe('ExtraKeysRow', () => {
       'END',
       'PGUP',
       'TAB',
-      'SHIFT',
       'CTRL',
       'ALT',
+      '~',
       '←',
       '↓',
       '→',
@@ -223,7 +233,7 @@ describe('ExtraKeysRow', () => {
   });
 
   it('composes an armed shift modifier into the character keys and consumes it', async () => {
-    const { onModifierUsed, onWrite } = await renderRow({ armedModifier: 'shift' });
+    const { onModifierUsed, onWrite } = await renderRow({ armedModifiers: [oneShot('shift')] });
     await fireEvent.press(key('/'));
     await fireEvent.press(key('-'));
     await fireEvent.press(key('~'));
@@ -232,19 +242,22 @@ describe('ExtraKeysRow', () => {
   });
 
   it('sends back-tab for shift on the tab key', async () => {
-    const { onWrite } = await renderRow({ armedModifier: 'shift' });
+    const { onWrite } = await renderRow({ armedModifiers: [oneShot('shift')] });
     await fireEvent.press(key('TAB'));
     expect(onWrite).toHaveBeenLastCalledWith('\x1b[Z');
   });
 
   it('sends the shifted arrow sequence for shift on an arrow key', async () => {
-    const { onWrite } = await renderRow({ armedModifier: 'shift', isApplicationCursorMode: true });
+    const { onWrite } = await renderRow({
+      armedModifiers: [oneShot('shift')],
+      isApplicationCursorMode: true,
+    });
     await fireEvent.press(key('↑'));
     expect(onWrite).toHaveBeenLastCalledWith('\x1b[1;2A');
   });
 
   it('sends the shifted function key sequence for shift on a function key', async () => {
-    const { onWrite } = await renderRow({ armedModifier: 'shift' });
+    const { onWrite } = await renderRow({ armedModifiers: [oneShot('shift')] });
     await fireEvent.press(layersButton());
     await fireEvent.press(key('F5'));
     await fireEvent.press(key('F1'));
@@ -255,17 +268,34 @@ describe('ExtraKeysRow', () => {
   });
 
   it('composes an armed ctrl modifier into the next character key and consumes it', async () => {
-    const { onModifierUsed, onWrite } = await renderRow({ armedModifier: 'ctrl' });
+    const { onModifierUsed, onWrite } = await renderRow({ armedModifiers: [oneShot('ctrl')] });
     await fireEvent.press(key('/'));
     expect(onWrite).toHaveBeenLastCalledWith('\x0f');
     expect(onModifierUsed).toHaveBeenCalledTimes(1);
   });
 
   it('composes an armed alt modifier into the next special key and consumes it', async () => {
-    const { onModifierUsed, onWrite } = await renderRow({ armedModifier: 'alt' });
+    const { onModifierUsed, onWrite } = await renderRow({ armedModifiers: [oneShot('alt')] });
     await fireEvent.press(key('↑'));
     expect(onWrite).toHaveBeenLastCalledWith('\x1b\x1b[A');
     expect(onModifierUsed).toHaveBeenCalledTimes(1);
+  });
+
+  it('composes a sticky ctrl and a one-shot shift into the next arrow', async () => {
+    const { onModifierUsed, onWrite } = await renderRow({
+      armedModifiers: [sticky('ctrl'), oneShot('shift')],
+    });
+    await fireEvent.press(key('↑'));
+    expect(onWrite).toHaveBeenLastCalledWith('\x1b[1;6A');
+    expect(onModifierUsed).toHaveBeenCalledTimes(1);
+  });
+
+  it('composes ctrl into an arrow key and reports every use while it stays sticky', async () => {
+    const { onModifierUsed, onWrite } = await renderRow({ armedModifiers: [sticky('ctrl')] });
+    await fireEvent.press(key('/'));
+    await fireEvent.press(key('↑'));
+    expect(onWrite.mock.calls.map(([sequence]) => { return sequence; })).toEqual(['\x0f', '\x1b[1;5A']);
+    expect(onModifierUsed).toHaveBeenCalledTimes(2);
   });
 
   it('passes sequences through uncomposed when no modifier is armed', async () => {
@@ -341,7 +371,7 @@ describe('ExtraKeysRow', () => {
   });
 
   it('composes an armed alt modifier into a function key and consumes it', async () => {
-    const { onModifierUsed, onWrite } = await renderRow({ armedModifier: 'alt' });
+    const { onModifierUsed, onWrite } = await renderRow({ armedModifiers: [oneShot('alt')] });
     await fireEvent.press(layersButton());
     await fireEvent.press(key('F1'));
     expect(onWrite).toHaveBeenLastCalledWith('\x1b\x1bOP');
@@ -363,35 +393,45 @@ describe('ExtraKeysRow', () => {
 
   it('highlights the armed modifier key', async () => {
     const { rerender } = await renderRow();
-    await rerender({ armedModifier: 'ctrl' });
+    await rerender({ armedModifiers: [oneShot('ctrl')] });
     expect(activeBackgroundOf(key('CTRL'))).toBe('#5c5c8a');
     expect(activeBackgroundOf(key('ALT'))).toBeNull();
-    await rerender({ armedModifier: 'alt' });
+    await rerender({ armedModifiers: [oneShot('alt')] });
     expect(activeBackgroundOf(key('ALT'))).toBe('#5c5c8a');
-    await rerender({ armedModifier: null });
+    await rerender({ armedModifiers: NO_ARMED_MODIFIERS });
     expect(activeBackgroundOf(key('CTRL'))).toBeNull();
   });
 
   it('marks a sticky modifier with a dot, with no press in progress', async () => {
-    const { rerender } = await renderRow({ armedModifier: 'ctrl', isModifierLocked: true });
+    const { rerender } = await renderRow({ armedModifiers: [sticky('ctrl')] });
     expect(screen.getByTestId('extra-key-sticky-ctrl')).toBeTruthy();
     expect(screen.queryByTestId('extra-key-sticky-shift')).toBeNull();
     expect(screen.queryByTestId('extra-key-sticky-alt')).toBeNull();
-    await rerender({ armedModifier: 'shift', isModifierLocked: true });
+    await rerender({ armedModifiers: [sticky('shift')] });
     expect(screen.queryByTestId('extra-key-sticky-ctrl')).toBeNull();
     expect(screen.getByTestId('extra-key-sticky-shift')).toBeTruthy();
-    await rerender({ armedModifier: null, isModifierLocked: true });
+    await rerender({ armedModifiers: NO_ARMED_MODIFIERS });
     expect(screen.queryByTestId('extra-key-sticky-shift')).toBeNull();
   });
 
   it('keeps the dot off a one-shot modifier', async () => {
-    const { rerender } = await renderRow({ armedModifier: 'alt', isModifierLocked: false });
+    const { rerender } = await renderRow({ armedModifiers: [oneShot('alt')] });
     expect(activeBackgroundOf(key('ALT'))).toBe('#5c5c8a');
     expect(screen.queryByTestId('extra-key-sticky-alt')).toBeNull();
-    await rerender({ armedModifier: 'alt', isModifierLocked: true });
+    await rerender({ armedModifiers: [sticky('alt')] });
     expect(screen.getByTestId('extra-key-sticky-alt')).toBeTruthy();
-    await rerender({ armedModifier: null, isModifierLocked: false });
+    await rerender({ armedModifiers: NO_ARMED_MODIFIERS });
     expect(screen.queryByTestId('extra-key-sticky-alt')).toBeNull();
+  });
+
+  it('highlights and dots every sticky modifier, each on its own', async () => {
+    await renderRow({ armedModifiers: [sticky('ctrl'), sticky('alt'), oneShot('shift')] });
+    expect(activeBackgroundOf(key('SHIFT'))).toBe('#5c5c8a');
+    expect(activeBackgroundOf(key('CTRL'))).toBe('#5c5c8a');
+    expect(activeBackgroundOf(key('ALT'))).toBe('#5c5c8a');
+    expect(screen.queryByTestId('extra-key-sticky-shift')).toBeNull();
+    expect(screen.getByTestId('extra-key-sticky-ctrl')).toBeTruthy();
+    expect(screen.getByTestId('extra-key-sticky-alt')).toBeTruthy();
   });
 
   describe('hold-to-repeat', () => {
@@ -483,11 +523,11 @@ describe('ExtraKeysRow', () => {
     });
 
     it('composes a one-shot modifier into the first key only', async () => {
-      const { onModifierUsed, onWrite, rerender } = await renderRow({ armedModifier: 'shift' });
+      const { onModifierUsed, onWrite, rerender } = await renderRow({ armedModifiers: [oneShot('shift')] });
       const { initialDelayMs } = constant.keyboard.repeat;
       await fireEvent(key('↑'), 'pressIn');
       // The screen disarms a one-shot modifier once its key consumed it.
-      await rerender({ armedModifier: null });
+      await rerender({ armedModifiers: NO_ARMED_MODIFIERS });
       await act(async () => {
         jest.advanceTimersByTime(initialDelayMs);
       });
@@ -496,13 +536,39 @@ describe('ExtraKeysRow', () => {
     });
 
     it('composes a sticky modifier into every repeat', async () => {
-      const { onWrite } = await renderRow({ armedModifier: 'shift', isModifierLocked: true });
+      const { onWrite } = await renderRow({ armedModifiers: [sticky('shift')] });
       const { initialDelayMs, intervalMs } = constant.keyboard.repeat;
       await fireEvent(key('→'), 'pressIn');
       await act(async () => {
         jest.advanceTimersByTime(initialDelayMs + intervalMs);
       });
       expect(writtenSequences(onWrite)).toEqual(['\x1b[1;2C', '\x1b[1;2C', '\x1b[1;2C']);
+    });
+
+    it('composes two sticky modifiers into every repeat', async () => {
+      const { onWrite } = await renderRow({ armedModifiers: [sticky('ctrl'), sticky('shift')] });
+      const { initialDelayMs, intervalMs } = constant.keyboard.repeat;
+      await fireEvent(key('↑'), 'pressIn');
+      await act(async () => {
+        jest.advanceTimersByTime(initialDelayMs + intervalMs);
+      });
+      expect(writtenSequences(onWrite)).toEqual(['\x1b[1;6A', '\x1b[1;6A', '\x1b[1;6A']);
+    });
+
+    it('keeps a sticky modifier in the repeats after a one-shot next to it was consumed', async () => {
+      const { onModifierUsed, onWrite, rerender } = await renderRow({
+        armedModifiers: [sticky('ctrl'), oneShot('shift')],
+      });
+      const { initialDelayMs } = constant.keyboard.repeat;
+      await fireEvent(key('↑'), 'pressIn');
+      // The screen consumes the one-shot shift and keeps the sticky ctrl.
+      await rerender({ armedModifiers: [sticky('ctrl')] });
+      await act(async () => {
+        jest.advanceTimersByTime(initialDelayMs);
+      });
+      expect(writtenSequences(onWrite)).toEqual(['\x1b[1;6A', '\x1b[1;5A']);
+      // Every written key reports its use while a modifier stays armed.
+      expect(onModifierUsed).toHaveBeenCalledTimes(2);
     });
 
     it('does not repeat a held key that is not an arrow', async () => {
@@ -608,16 +674,57 @@ describe('ExtraKeysRow', () => {
     expect(screen.queryByRole('button', { name: 'F1' })).toBeNull();
   });
 
-  it('hides the keyboard button while the selection layer is showing', async () => {
+  it('gives every selection key the height of two stacked key rows', async () => {
+    const { rerender } = await renderRow();
+    // The other layers stack two 40 pixel keys with a 2 pixel gap.
+    expect(heightOf(key('ESC'))).toBe(40);
+    await fireEvent.press(layersButton());
+    await fireEvent.press(layersButton());
+    const selectionKeys = () => {
+      return [
+        screen.getByRole('button', { name: 'Start selection' }),
+        screen.getByRole('button', { name: 'Select from marker' }),
+        screen.getByRole('button', { name: 'Select to marker' }),
+        screen.getByRole('button', { name: 'Accept selection' }),
+      ];
+    };
+    selectionKeys().forEach((selectionKey) => {
+      expect(heightOf(selectionKey)).toBe(82);
+    });
+    await rerender({ isLandscape: true });
+    selectionKeys().forEach((selectionKey) => {
+      expect(heightOf(selectionKey)).toBe(82);
+    });
+  });
+
+  it('keeps the keyboard button on the selection layer, above the layers button', async () => {
     const { onToggleKeyboard, rerender } = await renderRow();
+    await fireEvent.press(layersButton());
+    await fireEvent.press(layersButton());
     expect(screen.getByRole('button', { name: 'Toggle keyboard' })).toBeTruthy();
+    await fireEvent.press(screen.getByRole('button', { name: 'Toggle keyboard' }));
+    // An active selection forces the same layer, so the button stays there.
     await rerender({ selection: activeSelection('from') });
-    expect(screen.queryByRole('button', { name: 'Toggle keyboard' })).toBeNull();
+    expect(screen.getByRole('button', { name: 'Toggle keyboard' })).toBeTruthy();
+    await fireEvent.press(screen.getByRole('button', { name: 'Toggle keyboard' }));
     await rerender({ selection: null });
     expect(screen.getByRole('button', { name: 'Toggle keyboard' })).toBeTruthy();
-    expect(onToggleKeyboard).not.toHaveBeenCalled();
+    expect(onToggleKeyboard).toHaveBeenCalledTimes(2);
   });
 });
+
+const heightOf = (element: { props: Record<string, any> }): number | undefined => {
+  const style = element.props.style as unknown;
+  const styles = Array.isArray(style) ? style : [style];
+  const heights = styles
+    .flatMap((entry) => {
+      return typeof entry === 'object' && entry !== null ? entry.height : undefined;
+    })
+    .filter((height) => {
+      return height !== undefined;
+    });
+  return heights[heights.length - 1];
+};
 
 const activeBackgroundOf = (element: { props: Record<string, any> }): string | null => {
   const style = element.props.style as unknown;

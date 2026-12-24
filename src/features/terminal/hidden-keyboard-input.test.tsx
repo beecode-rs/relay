@@ -5,6 +5,13 @@ import { Platform } from 'react-native';
 import { constant } from '@/constants/constant';
 import { HiddenKeyboardInput } from '@/features/terminal/hidden-keyboard-input';
 import type { HiddenKeyboardInputProps, TerminalKeyboardBuffer } from '@/features/terminal/hidden-keyboard-input';
+import type { ArmedModifier, ArmedModifiers, TerminalModifierName } from '@/features/terminal/modifier-input';
+
+const NO_ARMED_MODIFIERS: ArmedModifiers = [];
+
+const oneShot = (modifier: TerminalModifierName): ArmedModifier => {
+  return { isSticky: false, modifier };
+};
 
 type MountedInput = {
   onModifierUsed: jest.Mock;
@@ -17,7 +24,7 @@ const renderInput = async (props: Partial<HiddenKeyboardInputProps> = {}): Promi
   const onWrite = jest.fn();
   const elementFor = (next: Partial<HiddenKeyboardInputProps>) => (
     <HiddenKeyboardInput
-      armedModifier={null}
+      armedModifiers={NO_ARMED_MODIFIERS}
       onModifierUsed={onModifierUsed}
       onWrite={onWrite}
       {...next}
@@ -103,29 +110,60 @@ describe('HiddenKeyboardInput', () => {
     expect(onWrite).toHaveBeenLastCalledWith('\r');
   });
 
+  it('composes an armed alt modifier into the submit carriage return and disarms', async () => {
+    const { onModifierUsed, onWrite } = await renderInput({ armedModifiers: [oneShot('alt')] });
+    await fireEvent(input(), 'submitEditing');
+    expect(onWrite.mock.calls).toEqual([['\x1b\r']]);
+    expect(onModifierUsed).toHaveBeenCalledTimes(1);
+  });
+
+  it('leaves the submit carriage return for ctrl but still disarms it', async () => {
+    const { onModifierUsed, onWrite } = await renderInput({ armedModifiers: [oneShot('ctrl')] });
+    await fireEvent(input(), 'submitEditing');
+    expect(onWrite.mock.calls).toEqual([['\r']]);
+    expect(onModifierUsed).toHaveBeenCalledTimes(1);
+  });
+
   it('applies an armed ctrl modifier to the first typed character and disarms', async () => {
-    const { onModifierUsed, onWrite } = await renderInput({ armedModifier: 'ctrl' });
+    const { onModifierUsed, onWrite } = await renderInput({ armedModifiers: [oneShot('ctrl')] });
     await fireEvent.changeText(input(), `${constant.keyboard.sentinel}cd`);
     expect(onWrite).toHaveBeenLastCalledWith('\x03d');
     expect(onModifierUsed).toHaveBeenCalledTimes(1);
   });
 
   it('applies an armed alt modifier to the first typed character and disarms', async () => {
-    const { onModifierUsed, onWrite } = await renderInput({ armedModifier: 'alt' });
+    const { onModifierUsed, onWrite } = await renderInput({ armedModifiers: [oneShot('alt')] });
     await fireEvent.changeText(input(), `${constant.keyboard.sentinel}x`);
     expect(onWrite).toHaveBeenLastCalledWith('\x1bx');
     expect(onModifierUsed).toHaveBeenCalledTimes(1);
   });
 
   it('applies an armed shift modifier to the first typed character and disarms', async () => {
-    const { onModifierUsed, onWrite } = await renderInput({ armedModifier: 'shift' });
+    const { onModifierUsed, onWrite } = await renderInput({ armedModifiers: [oneShot('shift')] });
     await fireEvent.changeText(input(), `${constant.keyboard.sentinel}cd`);
     expect(onWrite).toHaveBeenLastCalledWith('Cd');
     expect(onModifierUsed).toHaveBeenCalledTimes(1);
   });
 
+  it('composes ctrl and alt armed together into the first typed character', async () => {
+    const { onModifierUsed, onWrite } = await renderInput({
+      armedModifiers: [oneShot('ctrl'), oneShot('alt')],
+    });
+    await fireEvent.changeText(input(), `${constant.keyboard.sentinel}c`);
+    expect(onWrite).toHaveBeenLastCalledWith('\x1b\x03');
+    expect(onModifierUsed).toHaveBeenCalledTimes(1);
+  });
+
+  it('leaves the rest of a typed batch uncomposed behind a combined chord', async () => {
+    const { onWrite } = await renderInput({
+      armedModifiers: [oneShot('ctrl'), oneShot('alt')],
+    });
+    await fireEvent.changeText(input(), `${constant.keyboard.sentinel}cd`);
+    expect(onWrite).toHaveBeenLastCalledWith('\x1b\x03d');
+  });
+
   it('keeps shifting every keystroke while shift stays armed', async () => {
-    const { onWrite } = await renderInput({ armedModifier: 'shift' });
+    const { onWrite } = await renderInput({ armedModifiers: [oneShot('shift')] });
     await fireEvent.changeText(input(), `${constant.keyboard.sentinel}h`);
     await fireEvent.changeText(input(), `${constant.keyboard.sentinel}i`);
     await fireEvent.changeText(input(), `${constant.keyboard.sentinel}!`);
@@ -133,7 +171,7 @@ describe('HiddenKeyboardInput', () => {
   });
 
   it('does not consume the modifier on pure backspace events', async () => {
-    const { onModifierUsed, onWrite } = await renderInput({ armedModifier: 'ctrl' });
+    const { onModifierUsed, onWrite } = await renderInput({ armedModifiers: [oneShot('ctrl')] });
     await fireEvent.changeText(input(), '');
     expect(onWrite).toHaveBeenLastCalledWith('\x7f');
     expect(onModifierUsed).not.toHaveBeenCalled();
@@ -270,7 +308,7 @@ describe('HiddenKeyboardInput', () => {
     it('flushes the buffered word when a modifier is armed', async () => {
       const mounted = await renderInput({ isKeyboardCompatibilityEnabled: true });
       await fireEvent.changeText(input(), `${constant.keyboard.sentinel}gi`);
-      await mounted.rerenderInput({ armedModifier: 'ctrl' });
+      await mounted.rerenderInput({ armedModifiers: [oneShot('ctrl')] });
       expect(mounted.onWrite).toHaveBeenCalledWith('gi');
       // The field keeps its text so an active dictation session survives.
       expect(input(`${constant.keyboard.sentinel}gi`).props.value).toBe(`${constant.keyboard.sentinel}gi`);
@@ -278,7 +316,7 @@ describe('HiddenKeyboardInput', () => {
 
     it('writes modifier chords immediately without buffering', async () => {
       const { onModifierUsed, onWrite } = await renderInput({
-        armedModifier: 'ctrl',
+        armedModifiers: [oneShot('ctrl')],
         isKeyboardCompatibilityEnabled: true,
       });
       await fireEvent.changeText(input(), `${constant.keyboard.sentinel}c`);

@@ -33,6 +33,7 @@
       "favicon": "./resource/icon/favicon.png"
     },
     "plugins": [
+      "./plugins/with-display-cutout.ts",
       "expo-router",
       [
         "expo-splash-screen",

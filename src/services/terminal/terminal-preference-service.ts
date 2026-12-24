@@ -1,5 +1,6 @@
 import type {
   FontSizeStepDirection,
+  TerminalFloatingButtonOpacityPercent,
   TerminalFontSizeOption,
   TerminalPreference,
   TerminalPreferenceStorage,
@@ -24,7 +25,13 @@ export class TerminalPreferenceService {
       return DEFAULT_TERMINAL_PREFERENCE;
     }
     return {
+      floatingButtonOpacityPercent: this._parseFloatingButtonOpacityPercent({
+        value: storedValue.floatingButtonOpacityPercent,
+      }),
       fontSize: this._parseFontSize({ value: storedValue.fontSize }),
+      isFloatingButtonEnabled: this._parseIsFloatingButtonEnabled({
+        value: storedValue.isFloatingButtonEnabled,
+      }),
       isKeyboardCompatibilityEnabled: this._parseIsKeyboardCompatibilityEnabled({
         value: storedValue.isKeyboardCompatibilityEnabled,
       }),
@@ -78,6 +85,35 @@ export class TerminalPreferenceService {
       default:
         return DEFAULT_TERMINAL_PREFERENCE.fontSize;
     }
+  }
+
+  // Only the offered steps parse: anything else (an older or hand-edited
+  // value) falls back to the default instead of an opacity with no menu entry.
+  protected _parseFloatingButtonOpacityPercent(params: {
+    value: unknown;
+  }): TerminalFloatingButtonOpacityPercent {
+    switch (params.value) {
+      case 20:
+        return 20;
+      case 40:
+        return 40;
+      case 60:
+        return 60;
+      case 80:
+        return 80;
+      case 100:
+        return 100;
+      default:
+        return DEFAULT_TERMINAL_PREFERENCE.floatingButtonOpacityPercent;
+    }
+  }
+
+  protected _parseIsFloatingButtonEnabled(params: { value: unknown }): boolean {
+    if (typeof params.value === 'boolean') {
+      return params.value;
+    }
+
+    return DEFAULT_TERMINAL_PREFERENCE.isFloatingButtonEnabled;
   }
 
   protected _parseIsKeyboardCompatibilityEnabled(params: { value: unknown }): boolean {

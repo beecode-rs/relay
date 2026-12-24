@@ -117,6 +117,51 @@ describe('keySequences.shiftMapped', () => {
   });
 });
 
+describe('keySequences.withModifierParameter', () => {
+  const withShift = (sequence: string): string | null => {
+    return keySequences.withModifierParameter({ isCtrl: false, isShift: true, sequence });
+  };
+
+  const withCtrl = (sequence: string): string | null => {
+    return keySequences.withModifierParameter({ isCtrl: true, isShift: false, sequence });
+  };
+
+  const withBoth = (sequence: string): string | null => {
+    return keySequences.withModifierParameter({ isCtrl: true, isShift: true, sequence });
+  };
+
+  it('returns null when neither modifier is held', () => {
+    expect(keySequences.withModifierParameter({ isCtrl: false, isShift: false, sequence: '\x1b[A' })).toBeNull();
+  });
+
+  it('returns null for a sequence that is not a CSI or SS3 key', () => {
+    expect(withCtrl('a')).toBeNull();
+    expect(withCtrl('\x1b')).toBeNull();
+    expect(withCtrl('\x1b[')).toBeNull();
+    expect(withCtrl('\x1bO')).toBeNull();
+    expect(withShift('\x1b[<64;1;1M')).toBeNull();
+    expect(withShift('\x1b[1;2A')).toBeNull();
+  });
+
+  it('appends parameter 2 for shift behind the own parameters, or the default', () => {
+    expect(withShift('\x1b[A')).toBe('\x1b[1;2A');
+    expect(withShift('\x1b[5~')).toBe('\x1b[5;2~');
+    expect(withShift('\x1bOP')).toBe('\x1b[1;2P');
+  });
+
+  it('appends parameter 5 for ctrl behind the own parameters, or the default', () => {
+    expect(withCtrl('\x1b[A')).toBe('\x1b[1;5A');
+    expect(withCtrl('\x1b[15~')).toBe('\x1b[15;5~');
+    expect(withCtrl('\x1bOS')).toBe('\x1b[1;5S');
+  });
+
+  it('appends parameter 6 for shift and ctrl held together', () => {
+    expect(withBoth('\x1b[A')).toBe('\x1b[1;6A');
+    expect(withBoth('\x1bOA')).toBe('\x1b[1;6A');
+    expect(withBoth('\x1b[5~')).toBe('\x1b[5;6~');
+  });
+});
+
 describe('keySequences.scrollSequence', () => {
   it('returns an empty sequence for zero rows', () => {
     expect(

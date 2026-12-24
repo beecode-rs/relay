@@ -1,5 +1,7 @@
 import { fireEvent, render, screen, waitFor } from '@testing-library/react-native';
 import { router } from 'expo-router';
+import { StyleSheet } from 'react-native';
+import { SafeAreaProvider } from 'react-native-safe-area-context';
 
 import { ServerFormScreen } from '@/features/servers/server-form-screen';
 import { deviceKeyService } from '@/services/connection/device-key';
@@ -993,5 +995,35 @@ describe('ServerFormScreen device key', () => {
     await waitForDeviceKeyReady();
 
     expect(screen.queryByText(/Connection failed/)).toBeNull();
+  });
+});
+
+describe('ServerFormScreen layout', () => {
+  it('keeps the fields clear of the nav bar and of a camera cutout on a screen edge', async () => {
+    await render(
+      <SafeAreaProvider
+        initialMetrics={{
+          frame: { height: 640, width: 320, x: 0, y: 0 },
+          insets: { bottom: 24, left: 30, right: 30, top: 24 },
+        }}
+      >
+        <ServerFormScreen store={createStore().store} credentialStore={createCredentialStore()} />
+      </SafeAreaProvider>
+    );
+
+    // The form's own 16 px padding plus the inset on the bottom and side edges; the top stays at the plain padding, left to the native header.
+    const scrollContentStyle = StyleSheet.flatten(
+      screen.getByTestId('server-form-scroll').props.contentContainerStyle
+    );
+    expect(scrollContentStyle).toMatchObject({ padding: 16, paddingBottom: 24, paddingLeft: 46, paddingRight: 46 });
+  });
+
+  it('adds no side padding on a screen without a side cutout', async () => {
+    await render(<ServerFormScreen store={createStore().store} credentialStore={createCredentialStore()} />);
+
+    const scrollContentStyle = StyleSheet.flatten(
+      screen.getByTestId('server-form-scroll').props.contentContainerStyle
+    );
+    expect(scrollContentStyle).toMatchObject({ paddingBottom: 16, paddingLeft: 16, paddingRight: 16 });
   });
 });

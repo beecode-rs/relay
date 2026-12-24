@@ -2,6 +2,7 @@ import { type JSX } from 'react';
 import { Switch } from 'react-native-paper';
 
 import { useTerminalPreference } from '@/components/terminal-preference-context';
+import { FloatingButtonOpacityMenu } from '@/features/settings/floating-button-opacity-menu';
 import { SettingsRow } from '@/features/settings/settings-row';
 import { SettingsSection } from '@/features/settings/settings-section';
 import { TerminalFontSizeMenu } from '@/features/settings/terminal-font-size-menu';
@@ -10,6 +11,10 @@ import { UpdateSettingsSection } from '@/features/settings/update-settings-secti
 
 export const SystemSettingsTab = (): JSX.Element => {
   const { preference, savePreference } = useTerminalPreference();
+
+  const handleToggleFloatingButton = (nextValue: boolean): void => {
+    void savePreference({ ...preference, isFloatingButtonEnabled: nextValue });
+  };
 
   const handleToggleKeyboardCompatibility = (nextValue: boolean): void => {
     void savePreference({ ...preference, isKeyboardCompatibilityEnabled: nextValue });
@@ -26,6 +31,22 @@ export const SystemSettingsTab = (): JSX.Element => {
       </SettingsSection>
       <SettingsSection title="Terminal">
         <SettingsRow control={<TerminalFontSizeMenu />} description="Terminal text size" label="Font size" />
+        <SettingsRow
+          control={
+            <Switch
+              onValueChange={handleToggleFloatingButton}
+              testID="floating-button-switch"
+              value={preference.isFloatingButtonEnabled}
+            />
+          }
+          description="On adds a button that hides the keyboard, extra keys and header so the terminal fills the screen. Off removes it, and with it the way into full screen"
+          label="Floating button"
+        />
+        <SettingsRow
+          control={<FloatingButtonOpacityMenu />}
+          description="How see-through the floating full screen button is"
+          label="Floating button opacity"
+        />
         <SettingsRow
           control={
             <Switch

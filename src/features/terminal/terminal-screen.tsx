@@ -25,9 +25,11 @@ import { constant } from '@/constants/constant';
 import { useOptionalTerminalPreference } from '@/components/terminal-preference-context';
 import { charMetrics } from '@/features/terminal/char-metrics';
 import { ExtraKeysRow } from '@/features/terminal/extra-keys-row';
+import { FloatingButton } from '@/features/terminal/floating-button';
 import { HiddenKeyboardInput } from '@/features/terminal/hidden-keyboard-input';
 import type { TerminalInputRef, TerminalKeyboardBuffer } from '@/features/terminal/hidden-keyboard-input';
-import type { TerminalModifierName } from '@/features/terminal/modifier-input';
+import { modifierInput } from '@/features/terminal/modifier-input';
+import type { ArmedModifiers, TerminalModifierName } from '@/features/terminal/modifier-input';
 import { ServersDrawer } from '@/features/terminal/servers-drawer';
 import type { ServersDrawerServer } from '@/features/terminal/servers-drawer';
 import { TerminalView } from '@/features/terminal/terminal-view';
@@ -293,9 +295,9 @@ export function TerminalScreen({
     return { status: 'idle' };
   });
   const [tmuxListings, setTmuxListings] = useState<Record<string, TmuxListingState>>({});
-  const [armedModifier, setArmedModifier] = useState<TerminalModifierName | null>(null);
-  const [isModifierLocked, setIsModifierLocked] = useState(false);
+  const [armedModifiers, setArmedModifiers] = useState<ArmedModifiers>(() => []);
   const [isDrawerOpen, setIsDrawerOpen] = useState(false);
+  const [isFullscreen, setIsFullscreen] = useState(false);
   const [isScreenFocused, setIsScreenFocused] = useState(true);
   const isAppActive = useIsAppActive();
   const [isKeyboardVisible, setIsKeyboardVisible] = useState(false);
@@ -322,9 +324,15 @@ export function TerminalScreen({
     paddingBottom: screenBottomInsetOf(keyboardInsetHeight, safeAreaInsets.bottom, Platform.OS),
   };
 
-  const landscapeInsetStyle = isLandscape
-    ? { paddingLeft: safeAreaInsets.left, paddingRight: safeAreaInsets.right }
-    : undefined;
+  // Outside full screen these keep the terminal off a camera cutout on a
+  // screen edge in landscape. Full screen drops them along with the header
+  // (which holds the top padding), so the terminal runs under the status
+  // bar and the cutout; only the bottom padding stays, above the keyboard
+  // and the navigation bar.
+  const landscapeInsetStyle =
+    isLandscape && !isFullscreen
+      ? { paddingLeft: safeAreaInsets.left, paddingRight: safeAreaInsets.right }
+      : undefined;
 
   const fontFamily = isFontsLoaded ? 'JetBrainsMono_400Regular' : 'monospace';
   const boldFontFamily = isFontsLoaded ? 'JetBrainsMono_700Bold' : 'monospace';
@@ -532,25 +540,35 @@ export function TerminalScreen({
     showKeyboard();
   };
 
-  const handleModifierTap = (modifier: TerminalModifierName) => {
-    if (armedModifier === modifier) {
-      setArmedModifier(null);
-      setIsModifierLocked(false);
-      return;
+  // Full screen is for reading: the keyboard, the extra keys and the header
+  // give way to the terminal, which then runs under the status bar and the
+  // camera cutout. The floating button stays and is the way back.
+  const handleToggleFullscreen = () => {
+    if (!isFullscreen) {
+      Keyboard.dismiss();
     }
-    setArmedModifier(modifier);
-    setIsModifierLocked(false);
+    setIsFullscreen((previous) => {
+      return !previous;
+    });
+  };
+
+  // Each transition reads the latest state, so two quick taps cannot lose one.
+  const handleModifierTap = (modifier: TerminalModifierName) => {
+    setArmedModifiers((previous) => {
+      return modifierInput.tap(previous, modifier);
+    });
   };
 
   const handleModifierLongPress = (modifier: TerminalModifierName) => {
-    setArmedModifier(modifier);
-    setIsModifierLocked(true);
+    setArmedModifiers((previous) => {
+      return modifierInput.lock(previous, modifier);
+    });
   };
 
   const handleModifierUsed = () => {
-    if (!isModifierLocked) {
-      setArmedModifier(null);
-    }
+    setArmedModifiers((previous) => {
+      return modifierInput.consume(previous);
+    });
   };
 
   const handleWrite = (sequence: string) => {
@@ -1194,33 +1212,35 @@ export function TerminalScreen({
 
   return (
     <View style={[styles.screen, keyboardInsetStyle, landscapeInsetStyle]} testID="terminal-screen">
-      <View style={[styles.topBar, { paddingTop: safeAreaInsets.top }]}>
-        <Pressable
-          accessibilityLabel="Instances"
-          accessibilityRole="button"
-          onPress={handleOpenDrawer}
-          style={styles.menuButton}
-        >
-          <MaterialCommunityIcons color={constant.terminal.fg} name="menu" size={24} />
-        </Pressable>
-        <View style={[styles.statusDot, { backgroundColor: statusDotColorOf(sessionState.status) }]} />
-        <Text numberOfLines={1} style={styles.hostText}>
-          {terminalTarget === null
-            ? ''
-            : topBarTitleOf(
-                terminalTarget.connectOptions,
-                tmuxListings[terminalTarget.profileId]?.currentSessionName ?? null
-              )}
-        </Text>
-        <Pressable
-          accessibilityLabel="Disconnect"
-          accessibilityRole="button"
-          onPress={handleDisconnect}
-          style={styles.disconnectButton}
-        >
-          <Text style={styles.disconnectText}>X</Text>
-        </Pressable>
-      </View>
+      {!isFullscreen && (
+        <View style={[styles.topBar, { paddingTop: safeAreaInsets.top }]}>
+          <Pressable
+            accessibilityLabel="Instances"
+            accessibilityRole="button"
+            onPress={handleOpenDrawer}
+            style={styles.menuButton}
+          >
+            <MaterialCommunityIcons color={constant.terminal.fg} name="menu" size={24} />
+          </Pressable>
+          <View style={[styles.statusDot, { backgroundColor: statusDotColorOf(sessionState.status) }]} />
+          <Text numberOfLines={1} style={styles.hostText}>
+            {terminalTarget === null
+              ? ''
+              : topBarTitleOf(
+                  terminalTarget.connectOptions,
+                  tmuxListings[terminalTarget.profileId]?.currentSessionName ?? null
+                )}
+          </Text>
+          <Pressable
+            accessibilityLabel="Disconnect"
+            accessibilityRole="button"
+            onPress={handleDisconnect}
+            style={styles.disconnectButton}
+          >
+            <Text style={styles.disconnectText}>X</Text>
+          </Pressable>
+        </View>
+      )}
       <View style={[styles.content, isLandscape && styles.contentLandscape]} testID="terminal-content">
         <View style={styles.terminalArea} testID="terminal-area" {...pinchPanHandlers}>
           {isTerminalActive ? (
@@ -1266,28 +1286,36 @@ export function TerminalScreen({
           >
             {constant.terminal.gridProbe.text}
           </Text>
+          {preference.isFloatingButtonEnabled && (
+            <FloatingButton
+              isFullscreen={isFullscreen}
+              onToggle={handleToggleFullscreen}
+              opacityPercent={preference.floatingButtonOpacityPercent}
+            />
+          )}
         </View>
-        <ExtraKeysRow
-          armedModifier={armedModifier}
-          isSelectionAcceptable={terminalSelection.isAcceptable}
-          isApplicationCursorMode={activeSession?.isApplicationCursorKeys ?? false}
-          isConnected={isTerminalActive}
-          isKeyboardVisible={isKeyboardVisible}
-          isLandscape={isLandscape}
-          isModifierLocked={isModifierLocked}
-          onModifierLongPress={handleModifierLongPress}
-          onModifierTap={handleModifierTap}
-          onModifierUsed={handleModifierUsed}
-          onSelectionAccept={terminalSelection.accept}
-          onSelectionMarkerTap={terminalSelection.setActiveMarker}
-          onSelectionToggle={handleSelectionToggle}
-          onToggleKeyboard={handleToggleKeyboard}
-          onWrite={handleExtraKeysWrite}
-          selection={terminalSelection.selection}
-        />
+        {!isFullscreen && (
+          <ExtraKeysRow
+            armedModifiers={armedModifiers}
+            isSelectionAcceptable={terminalSelection.isAcceptable}
+            isApplicationCursorMode={activeSession?.isApplicationCursorKeys ?? false}
+            isConnected={isTerminalActive}
+            isKeyboardVisible={isKeyboardVisible}
+            isLandscape={isLandscape}
+            onModifierLongPress={handleModifierLongPress}
+            onModifierTap={handleModifierTap}
+            onModifierUsed={handleModifierUsed}
+            onSelectionAccept={terminalSelection.accept}
+            onSelectionMarkerTap={terminalSelection.setActiveMarker}
+            onSelectionToggle={handleSelectionToggle}
+            onToggleKeyboard={handleToggleKeyboard}
+            onWrite={handleExtraKeysWrite}
+            selection={terminalSelection.selection}
+          />
+        )}
       </View>
       <HiddenKeyboardInput
-        armedModifier={armedModifier}
+        armedModifiers={armedModifiers}
         bufferRef={keyboardBufferRef}
         inputRef={inputRef}
         isKeyboardCompatibilityEnabled={preference.isKeyboardCompatibilityEnabled}

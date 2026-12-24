@@ -49,8 +49,11 @@ const FIXED_SEQUENCES: Record<string, string> = {
 const BACK_TAB_SEQUENCE = '\x1b[Z';
 // A cursor key sends no parameters, so a modifier is appended to this default.
 const DEFAULT_CSI_PARAMETER = '1';
-// xterm encodes a held shift as modifier parameter 2, appended to the key's own.
-const SHIFT_MODIFIER_PARAMETER = ';2';
+// xterm encodes held modifiers as one parameter appended to the key's own: 1
+// for the key by itself, plus 1 while shift is held and 4 while ctrl is.
+const UNMODIFIED_PARAMETER = 1;
+const SHIFT_MODIFIER_PARAMETER = 1;
+const CTRL_MODIFIER_PARAMETER = 4;
 // What each key of a US layout produces with shift held; letters go upper case.
 const SHIFTED_CHARACTERS: Record<string, string> = {
   '`': '~',
@@ -85,6 +88,39 @@ const shiftedCharacterOf = (character: string): string => {
     return character.toUpperCase();
   }
   return SHIFTED_CHARACTERS[character] ?? character;
+};
+
+const modifierParameterOf = (params: { isCtrl: boolean; isShift: boolean }): number => {
+  const { isCtrl, isShift } = params;
+
+  if (isCtrl && isShift) {
+    return UNMODIFIED_PARAMETER + SHIFT_MODIFIER_PARAMETER + CTRL_MODIFIER_PARAMETER;
+  }
+  if (isCtrl) {
+    return UNMODIFIED_PARAMETER + CTRL_MODIFIER_PARAMETER;
+  }
+  if (isShift) {
+    return UNMODIFIED_PARAMETER + SHIFT_MODIFIER_PARAMETER;
+  }
+  return UNMODIFIED_PARAMETER;
+};
+
+// The parameters a CSI or SS3 key carries of its own, with the default a key
+// without parameters shares, or null for any other sequence. An SS3 key sends
+// none, and a CSI key sends digits at most, so one final byte has to follow
+// its bracket.
+const keyParametersOf = (sequence: string): string | null => {
+  if (sequence.startsWith('\x1bO') && sequence.length === 3) {
+    return DEFAULT_CSI_PARAMETER;
+  }
+  if (!sequence.startsWith('\x1b[') || sequence.length < 3) {
+    return null;
+  }
+  const ownParameters = sequence.slice(2, -1);
+  if (!CSI_PARAMETER_PATTERN.test(ownParameters)) {
+    return null;
+  }
+  return ownParameters === '' ? DEFAULT_CSI_PARAMETER : ownParameters;
 };
 
 const CURSOR_KEY_SEQUENCES: Record<string, { normal: string; application: string }> = {
@@ -140,6 +176,23 @@ export const keySequences = {
     return `\x1b${sequence}`;
   },
 
+  // Shift and ctrl have no code of their own on a CSI or SS3 key: the key
+  // gains the xterm modifier parameter, and an SS3 key takes its CSI form.
+  // Any other sequence, or neither modifier held, gets null. Alt is a plain
+  // escape prefix in front of the key and stays with the caller.
+  withModifierParameter(params: { isCtrl: boolean; isShift: boolean; sequence: string }): string | null {
+    const { isCtrl, isShift, sequence } = params;
+    if (!isCtrl && !isShift) {
+      return null;
+    }
+    const ownParameters = keyParametersOf(sequence);
+    if (ownParameters === null) {
+      return null;
+    }
+    const modifierParameter = modifierParameterOf({ isCtrl, isShift });
+    return `\x1b[${ownParameters};${modifierParameter}${sequence.slice(-1)}`;
+  },
+
   // Shift has no code of its own: a character becomes its shifted symbol, tab
   // becomes back-tab, and a CSI or SS3 key gains the shift modifier parameter.
   shiftMapped(sequence: string): string {
@@ -149,16 +202,7 @@ export const keySequences = {
     if (sequence.length === 1) {
       return shiftedCharacterOf(sequence);
     }
-    const isCsi = sequence.startsWith('\x1b[');
-    const isSs3 = sequence.startsWith('\x1bO');
-    if (!isCsi && !isSs3) {
-      return sequence;
-    }
-    const ownParameters = isCsi ? sequence.slice(2, -1) : '';
-    if (!CSI_PARAMETER_PATTERN.test(ownParameters)) {
-      return sequence;
-    }
-    const parameters = ownParameters === '' ? DEFAULT_CSI_PARAMETER : ownParameters;
-    return `\x1b[${parameters}${SHIFT_MODIFIER_PARAMETER}${sequence.slice(-1)}`;
+    const withParameter = this.withModifierParameter({ isCtrl: false, isShift: true, sequence });
+    return withParameter ?? sequence;
   },
 };

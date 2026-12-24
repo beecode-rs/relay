@@ -7,7 +7,7 @@ The detail behind the [README](../../README.md) feature list — settings, edge 
 - **Servers** — connect to any number of SSH servers; password, private key, or device-key auth; one-shot Test Connection; clone an existing server; per-server remote working directory picked from an SSH folder browser.
 - **Device SSH key** — a key generated on the device, installable onto a server straight from the server form; rename, regenerate, remove, or copy it in settings.
 - **Host keys (TOFU)** — first connect shows the key's SHA256 fingerprint for accept/reject; accepted keys are kept as known_hosts-format lines.
-- **Terminal** — interactive `xterm-256color` shell; extra-keys row with special, F1–F12, and select layers; hidden-keyboard input; live PTY resize; pinch-to-zoom or settings font size; landscape layout; text selection with copy; modifier lock; scrollback with tmux-aware remote scrolling.
+- **Terminal** — interactive `xterm-256color` shell; extra-keys row with special, F1–F12, and select layers; hidden-keyboard input; live PTY resize; pinch-to-zoom or settings font size; full screen from a floating button; landscape layout; text selection with copy; modifier lock; scrollback with tmux-aware remote scrolling.
 - **tmux sessions** — a drawer to switch, create, rename, clone, and delete sessions; sessions survive disconnects and re-attach automatically; tmux install prompt when it is missing.
 - **Multi-server** — stay connected to several servers at once and switch between them from the side menu.
 - **Settings** — light/dark/system theming, terminal preferences, SSH key management, a biometric app lock, and an about screen.
@@ -49,13 +49,14 @@ The detail behind the [README](../../README.md) feature list — settings, edge 
 
 - Interactive `xterm-256color` PTY shell, with a 256-color palette and fallback glyphs for symbols the bundled font lacks.
 - Extra keys row with three layers: the special layer (ESC, `~`, `/`, `-`, TAB, SHIFT, CTRL, ALT, HOME, END, PGUP, PGDN and the four arrows), a function key layer (F1 to F12), and a select layer.
-- Tap SHIFT, CTRL or ALT to arm it for the next key only. Long-press it to make it sticky: it stays armed for every key until you tap it again, and its key carries a small dot in the corner for as long as it is sticky, whether or not the key is being pressed.
-- SHIFT upper-cases typed letters and swaps symbol keys to their shifted symbol (`/` sends `?`, `-` sends `_`). SHIFT with TAB sends back-tab, and with an arrow, home, end or function key sends the shifted form of that key.
+- Tap SHIFT, CTRL or ALT to arm it for the next key only. Long-press it to make it sticky: it stays armed for every key until you tap it again, and its key carries a small dot in the corner for as long as it is sticky, whether or not the key is being pressed. Several modifiers can be armed at once, each one-shot or sticky on its own, and every key sent from then on gets all of them; tapping an armed key disarms only that key.
+- SHIFT and CTRL shape the key itself. SHIFT upper-cases typed letters and swaps symbol keys to their shifted symbol (`/` sends `?`, `-` sends `_`). SHIFT with TAB sends back-tab, and with an arrow, home, end or function key sends the shifted form of that key. CTRL sends the control code of a typed character (so `c` sends `^C`), and with an arrow, home, end, paging or function key sends the standard xterm modified form of that key. ALT always puts ESC in front of the key.
 - Hold an arrow key to repeat it: the key goes out as soon as you touch it, then repeats until you lift your finger.
 - Hidden-keyboard input — terminal input goes through a hidden input field, so keystrokes reach the remote shell directly.
 - Live PTY resize, with the terminal padded above the keyboard.
 - Adjustable font size: pinch to zoom, or pick a size in settings.
 - Dedicated landscape layout.
+- Full screen: a floating button at the terminal's top-right corner dismisses the keyboard and hides the extra keys and the header, so the terminal fills the screen and runs under the status bar and the camera cutout, in landscape also under a cutout on the screen's edge. The button stays on screen (kept clear of the cutout) and a second tap brings the keyboard toggle, extra keys and header back. Full screen is for reading: with the extra keys gone there is no keyboard toggle, so leave it to type.
 - Text selection with copy to clipboard, and optional selection-follows-finger.
 - Around 1000 rows of local scrollback; when tmux is attached (or a program tracks the mouse), scroll gestures are forwarded to the remote side instead.
 - Clean disconnect from the terminal's close action.
@@ -66,10 +67,12 @@ The detail behind the [README](../../README.md) feature list — settings, edge 
 <img src="../screenshots/side-menu-multi-sessions-multi-instances.png" height="480" alt="Side menu with multiple tmux sessions" />
 
 - A sessions drawer to switch, create, rename, clone, and delete sessions.
+- The drawer opens with the session you are in already on screen, even when the list is long.
 - Long-running remote programs (e.g. Claude Code in tmux) survive disconnects.
 - Reconnecting re-attaches automatically, to the last session you had open on that server.
 - If the server has no tmux installed, Relay offers the install command for its package manager.
 - Selecting an instance row detaches tmux and drops you into the server's raw shell.
+- An instance that is not connected lists nothing under its name and has no sessions to fold, so its group shows no chevron; tapping its name connects it.
 - Every session row has a status dot, refreshed every 2 seconds for each connected server while the app is in the foreground:
   - **Ring** (who is attached): green when Relay is attached, orange when another terminal is, half green and half orange for both, grey for nobody.
   - **Fill** (what it is doing), first match wins: blinking orange after a bell (15 s), blinking light blue while something runs in the session and output is younger than 60 s, yellow when something ran for at least 2 s and then went quiet or stopped and you have not opened the session since, green for the session you are looking at, steady light blue while something runs in it without printing, empty otherwise. The green dot also empties after 5 minutes without output and with nothing running.
@@ -81,7 +84,7 @@ The detail behind the [README](../../README.md) feature list — settings, edge 
 ## Settings
 
 - Light/dark/system theming.
-- Terminal preferences, including the font size and selection-follows-finger.
+- Terminal preferences: font size; the floating full screen button, whether it is shown at all and how see-through it is (20% to 100%); keyboard compatibility mode; selection-follows-finger.
 - Device SSH key management (rename, regenerate, remove, copy).
 - An about screen.
 

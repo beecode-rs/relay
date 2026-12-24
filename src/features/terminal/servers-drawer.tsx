@@ -10,6 +10,8 @@ import { FolderBrowserModal } from '@/components/folder-browser-modal';
 import { appInfo } from '@/constants/app';
 import { drawerMenuPositionUtil } from '@/features/terminal/drawer-menu-position-util';
 import type { DrawerMenuRect, DrawerMenuSize } from '@/features/terminal/drawer-menu-position-util';
+import { drawerScrollUtil } from '@/features/terminal/drawer-scroll-util';
+import type { DrawerScrollRect } from '@/features/terminal/drawer-scroll-util';
 import { SessionDotLegend } from '@/features/terminal/session-dot-legend';
 import { SessionStatusDot } from '@/features/terminal/session-status-dot';
 import type { SessionDotState } from '@/features/terminal/session-status-dot-util';
@@ -37,12 +39,74 @@ const MENU_EDGE_MARGIN = 8;
 
 type MenuTarget = { kind: 'server'; profileId: string } | { kind: 'session'; profileId: string; sessionName: string };
 
+type DrawerListFrame = { contentHeight: number; viewportHeight: number };
+
+type LayoutTarget =
+  | { kind: 'group'; profileId: string }
+  | { kind: 'body'; profileId: string }
+  | { kind: 'session'; profileId: string; sessionName: string };
+
 const toMenuKeyOf = (target: MenuTarget): string => {
   if (target.kind === 'server') {
     return `server:${target.profileId}`;
   }
 
   return `session:${target.profileId}:${target.sessionName}`;
+};
+
+const toLayoutKeyOf = (target: LayoutTarget): string => {
+  if (target.kind === 'group') {
+    return `group:${target.profileId}`;
+  }
+  if (target.kind === 'body') {
+    return `body:${target.profileId}`;
+  }
+
+  return `session:${target.profileId}:${target.sessionName}`;
+};
+
+// Where the list should open, measured from the top of its content: the row
+// of the current session, or the group header (from the group's top down to
+// where the body starts) when the instance has no current session or only a
+// stale name for one. A folded group is no more than its header and opens on
+// that. Undefined while the target is not laid out yet, or while a listing
+// that is still loading may change it.
+const toOpenTargetOf = (params: {
+  body: DrawerScrollRect | undefined;
+  currentSessionName: string | null;
+  group: DrawerScrollRect;
+  isFolded: boolean;
+  isLoading: boolean;
+  layouts: Map<string, DrawerScrollRect>;
+  profileId: string;
+  sessionNames: string[];
+}): DrawerScrollRect | undefined => {
+  const { body, currentSessionName, group, isFolded, isLoading, layouts, profileId, sessionNames } = params;
+  if (isFolded) {
+    return { height: group.height, top: group.top };
+  }
+  if (body === undefined) {
+    return undefined;
+  }
+  const header: DrawerScrollRect = { height: body.top, top: group.top };
+  if (currentSessionName === null) {
+    return header;
+  }
+  const row = layouts.get(toLayoutKeyOf({ kind: 'session', profileId, sessionName: currentSessionName }));
+  if (row !== undefined) {
+    return { height: row.height, top: group.top + body.top + row.top };
+  }
+  // A listed row is laid out with its listing, so it is still coming, and so
+  // is a named session that the listing does not know yet: creating one names
+  // it before the listing refreshes, and opening the drawer refreshes every
+  // listing.
+  if (isLoading || sessionNames.includes(currentSessionName)) {
+    return undefined;
+  }
+
+  // What a finished listing does not know is a stale name, as on an instance
+  // that is not connected: the header is the closest there is to it.
+  return header;
 };
 
 const INVALID_SESSION_NAME_CHARS_PATTERN = /[.:]/;
@@ -139,6 +203,21 @@ const toRemotePathOf = (trimmedPath: string, defaultPath: string): string => {
   return trimmedPath;
 };
 
+// Pressing an instance that is not connected is what starts it, so its label
+// says so; every other state keeps the plain select wording.
+const toServerSelectLabelOf = (server: ServersDrawerServer): string => {
+  const verb = server.status === 'disconnected' ? 'Connect' : 'Select';
+
+  return `${verb} instance ${server.displayName}`;
+};
+
+// A group folds only while its instance is connected, the one state that has sessions to hide.
+const isGroupFoldedOf = (params: { collapsedProfileIds: readonly string[]; server: ServersDrawerServer }): boolean => {
+  const { collapsedProfileIds, server } = params;
+
+  return server.status === 'connected' && collapsedProfileIds.includes(server.profileId);
+};
+
 export function ServersDrawer({
   isOpen,
   servers,
@@ -180,6 +259,15 @@ export function ServersDrawer({
   const [renameError, setRenameError] = useState<string | null>(null);
   const [isBrowserVisible, setIsBrowserVisible] = useState(false);
   const safeAreaInsets = useSafeAreaInsets();
+  // The session list opens on the session the user is in. The list frame and
+  // the layouts of its groups, bodies and rows are kept in refs, and the
+  // counter makes the open-scroll effect run again when one of them lands
+  // late.
+  const scrollRef = useRef<ScrollView>(null);
+  const layoutsRef = useRef(new Map<string, DrawerScrollRect>());
+  const listFrameRef = useRef<DrawerListFrame>({ contentHeight: 0, viewportHeight: 0 });
+  const isOpenScrollDecidedRef = useRef(false);
+  const [layoutRevision, setLayoutRevision] = useState(0);
 
   const handleClose = () => {
     setMenuTarget(null);
@@ -199,6 +287,102 @@ export function ServersDrawer({
       useNativeDriver: true,
     }).start();
   }, [isOpen, translateX]);
+
+  // Any layout of the list makes the open-scroll effect run again, so one
+  // that lands late is still picked up.
+  const handleLayoutMeasured = () => {
+    setLayoutRevision((previous) => {
+      return previous + 1;
+    });
+  };
+
+  const handleListLayout = (event: LayoutChangeEvent) => {
+    const viewportHeight = event.nativeEvent.layout.height;
+    listFrameRef.current = { ...listFrameRef.current, viewportHeight };
+    handleLayoutMeasured();
+  };
+
+  const handleListContentSizeChange = (contentWidth: number, contentHeight: number) => {
+    listFrameRef.current = { ...listFrameRef.current, contentHeight };
+    handleLayoutMeasured();
+  };
+
+  const toLayoutRecorder = (target: LayoutTarget) => {
+    const key = toLayoutKeyOf(target);
+
+    return (event: LayoutChangeEvent) => {
+      const { height, y } = event.nativeEvent.layout;
+      layoutsRef.current.set(key, { height, top: y });
+      handleLayoutMeasured();
+    };
+  };
+
+  // The list content unmounts while the drawer is closed, so nothing measured
+  // from it, the frame included, holds for the next open.
+  useEffect(() => {
+    if (isOpen) {
+      return;
+    }
+    layoutsRef.current.clear();
+    listFrameRef.current = { contentHeight: 0, viewportHeight: 0 };
+    isOpenScrollDecidedRef.current = false;
+  }, [isOpen]);
+
+  // Scrolls the list to the session the user is in, once per open, as soon as
+  // the list and that session are measured (its listing may land after the
+  // open). It never scrolls again after that, so the user's own scrolling, the
+  // dot legend and listing refreshes are not fought.
+  useEffect(() => {
+    const listFrame = listFrameRef.current;
+    if (!isOpen || isOpenScrollDecidedRef.current) {
+      return;
+    }
+    if (listFrame.contentHeight <= 0 || listFrame.viewportHeight <= 0) {
+      return;
+    }
+    const server = servers.find((candidate) => {
+      return candidate.profileId === currentProfileId;
+    });
+    if (server === undefined) {
+      // There is nothing to open on, but the open counts as decided all the
+      // same: an instance that becomes current while the drawer is open must
+      // not move the list under the user.
+      isOpenScrollDecidedRef.current = true;
+
+      return;
+    }
+    const { currentSessionName, isLoading, profileId, sessionNames } = server;
+    const group = layoutsRef.current.get(toLayoutKeyOf({ kind: 'group', profileId }));
+    if (group === undefined) {
+      return;
+    }
+    const body = layoutsRef.current.get(toLayoutKeyOf({ kind: 'body', profileId }));
+    // A folded group lays out no body and no rows, so the list opens on its
+    // header instead, the way it does without a current session.
+    const isFolded = isGroupFoldedOf({ collapsedProfileIds, server });
+    const target = toOpenTargetOf({
+      body,
+      currentSessionName,
+      group,
+      isFolded,
+      isLoading,
+      layouts: layoutsRef.current,
+      profileId,
+      sessionNames,
+    });
+    if (target === undefined) {
+      return;
+    }
+    const offset = drawerScrollUtil.toOpenOffset({
+      contentHeight: listFrame.contentHeight,
+      row: target,
+      viewportHeight: listFrame.viewportHeight,
+    });
+    isOpenScrollDecidedRef.current = true;
+    if (offset > 0) {
+      scrollRef.current?.scrollTo({ animated: false, y: offset });
+    }
+  }, [collapsedProfileIds, currentProfileId, isOpen, layoutRevision, servers]);
 
   const createTarget = servers.find((server) => {
     return server.profileId === createTargetId;
@@ -613,6 +797,7 @@ export function ServersDrawer({
         accessibilityRole="button"
         accessibilityState={{ selected: isCurrentSession }}
         key={`${server.profileId}-${sessionName}`}
+        onLayout={toLayoutRecorder({ kind: 'session', profileId: server.profileId, sessionName })}
         onPress={() => {
           onSelectSession(server.profileId, sessionName);
         }}
@@ -649,8 +834,11 @@ export function ServersDrawer({
   };
 
   const renderServerBody = (server: ServersDrawerServer) => {
+    // An instance that is not connected lists nothing: its name above is
+    // what connects it. The body wrapper stays, empty, so the open scroll
+    // still has the header height to open on.
     if (server.status === 'disconnected') {
-      return <Text style={styles.hintText}>Not connected</Text>;
+      return null;
     }
     // A reload keeps the already-loaded sessions on screen until the fresh
     // list lands; the instance row spinner signals the refresh in flight.
@@ -669,29 +857,42 @@ export function ServersDrawer({
   };
 
   const renderServerGroup = (server: ServersDrawerServer) => {
-    const isCollapsed = collapsedProfileIds.includes(server.profileId);
+    const isConnected = server.status === 'connected';
+    // A group that loses its connection unfolds again, so its body can never
+    // stay hidden with no way to open it.
+    const isCollapsed = isGroupFoldedOf({ collapsedProfileIds, server });
     const isCurrentServer = server.profileId === currentProfileId;
 
     return (
-      <View key={server.profileId} style={[styles.serverGroup, isCurrentServer ? styles.serverGroupCurrent : null]}>
+      <View
+        key={server.profileId}
+        onLayout={toLayoutRecorder({ kind: 'group', profileId: server.profileId })}
+        style={[styles.serverGroup, isCurrentServer ? styles.serverGroupCurrent : null]}
+        testID={`servers-drawer-group-${server.profileId}`}
+      >
         <View style={styles.serverHeader}>
+          {isConnected ? (
+            <Pressable
+              accessibilityLabel={`${isCollapsed ? 'Expand' : 'Collapse'} sessions for ${server.displayName}`}
+              accessibilityRole="button"
+              onPress={() => {
+                handleToggleCollapse(server.profileId);
+              }}
+              style={styles.chevronButton}
+              testID={`servers-drawer-chevron-${server.profileId}`}
+            >
+              <MaterialCommunityIcons
+                color={MUTED_COLOR}
+                name={isCollapsed ? 'chevron-right' : 'chevron-down'}
+                size={20}
+              />
+            </Pressable>
+          ) : (
+            // The empty box keeps the instance name at the same x position.
+            <View style={styles.chevronButton} />
+          )}
           <Pressable
-            accessibilityLabel={`${isCollapsed ? 'Expand' : 'Collapse'} sessions for ${server.displayName}`}
-            accessibilityRole="button"
-            onPress={() => {
-              handleToggleCollapse(server.profileId);
-            }}
-            style={styles.chevronButton}
-            testID={`servers-drawer-chevron-${server.profileId}`}
-          >
-            <MaterialCommunityIcons
-              color={MUTED_COLOR}
-              name={isCollapsed ? 'chevron-right' : 'chevron-down'}
-              size={20}
-            />
-          </Pressable>
-          <Pressable
-            accessibilityLabel={`Select instance ${server.displayName}`}
+            accessibilityLabel={toServerSelectLabelOf(server)}
             accessibilityRole="button"
             accessibilityState={{ selected: isCurrentServer }}
             onPress={() => {
@@ -729,7 +930,15 @@ export function ServersDrawer({
             <MaterialCommunityIcons color={MUTED_COLOR} name="dots-vertical" size={20} />
           </Pressable>
         </View>
-        {isCollapsed ? null : <View style={styles.serverBody}>{renderServerBody(server)}</View>}
+        {isCollapsed ? null : (
+          <View
+            onLayout={toLayoutRecorder({ kind: 'body', profileId: server.profileId })}
+            style={styles.serverBody}
+            testID={`servers-drawer-body-${server.profileId}`}
+          >
+            {renderServerBody(server)}
+          </View>
+        )}
       </View>
     );
   };
@@ -768,7 +977,13 @@ export function ServersDrawer({
               </Pressable>
             </View>
           </View>
-          <ScrollView style={styles.serverList}>
+          <ScrollView
+            onContentSizeChange={handleListContentSizeChange}
+            onLayout={handleListLayout}
+            ref={scrollRef}
+            style={styles.serverList}
+            testID="servers-drawer-list"
+          >
             {servers.length === 0 ? <Text style={styles.hintText}>No instances yet</Text> : null}
             {servers.map((server) => {
               return renderServerGroup(server);

@@ -30,7 +30,9 @@ describe('TerminalPreferenceService', () => {
           value: '{"fontSize":"l","isSelectionFollowFingerEnabled":true,"isVolumeFontSizeEnabled":false}',
         })
       ).toEqual({
+        floatingButtonOpacityPercent: 40,
         fontSize: 'l',
+        isFloatingButtonEnabled: true,
         isKeyboardCompatibilityEnabled: false,
         isSelectionFollowFingerEnabled: true,
       });
@@ -38,7 +40,9 @@ describe('TerminalPreferenceService', () => {
 
     it.each([null, '', 'not json', '42', '[]', '"m"'])('falls back to the defaults for %p', (value) => {
       expect(service.parsePreference({ value })).toEqual({
+        floatingButtonOpacityPercent: 40,
         fontSize: 'm',
+        isFloatingButtonEnabled: true,
         isKeyboardCompatibilityEnabled: false,
         isSelectionFollowFingerEnabled: false,
       });
@@ -46,7 +50,9 @@ describe('TerminalPreferenceService', () => {
 
     it('keeps the relative selection mode when the stored toggle is missing', () => {
       expect(service.parsePreference({ value: '{"fontSize":"s"}' })).toEqual({
+        floatingButtonOpacityPercent: 40,
         fontSize: 's',
+        isFloatingButtonEnabled: true,
         isKeyboardCompatibilityEnabled: false,
         isSelectionFollowFingerEnabled: false,
       });
@@ -54,7 +60,9 @@ describe('TerminalPreferenceService', () => {
 
     it('falls back to the relative selection mode for a non-boolean toggle', () => {
       expect(service.parsePreference({ value: '{"isSelectionFollowFingerEnabled":"yes"}' })).toEqual({
+        floatingButtonOpacityPercent: 40,
         fontSize: 'm',
+        isFloatingButtonEnabled: true,
         isKeyboardCompatibilityEnabled: false,
         isSelectionFollowFingerEnabled: false,
       });
@@ -62,7 +70,9 @@ describe('TerminalPreferenceService', () => {
 
     it('parses a stored keyboard compatibility toggle', () => {
       expect(service.parsePreference({ value: '{"isKeyboardCompatibilityEnabled":true}' })).toEqual({
+        floatingButtonOpacityPercent: 40,
         fontSize: 'm',
+        isFloatingButtonEnabled: true,
         isKeyboardCompatibilityEnabled: true,
         isSelectionFollowFingerEnabled: false,
       });
@@ -70,7 +80,9 @@ describe('TerminalPreferenceService', () => {
 
     it('falls back to the keyboard compatibility default for a non-boolean toggle', () => {
       expect(service.parsePreference({ value: '{"isKeyboardCompatibilityEnabled":"true"}' })).toEqual({
+        floatingButtonOpacityPercent: 40,
         fontSize: 'm',
+        isFloatingButtonEnabled: true,
         isKeyboardCompatibilityEnabled: false,
         isSelectionFollowFingerEnabled: false,
       });
@@ -78,7 +90,51 @@ describe('TerminalPreferenceService', () => {
 
     it('falls back to the default font size for an unknown option', () => {
       expect(service.parsePreference({ value: '{"fontSize":"huge"}' })).toEqual({
+        floatingButtonOpacityPercent: 40,
         fontSize: 'm',
+        isFloatingButtonEnabled: true,
+        isKeyboardCompatibilityEnabled: false,
+        isSelectionFollowFingerEnabled: false,
+      });
+    });
+
+    it.each([20, 40, 60, 80, 100] as const)('parses a stored floating button opacity of %i', (opacityPercent) => {
+      expect(service.parsePreference({ value: `{"floatingButtonOpacityPercent":${opacityPercent}}` })).toEqual({
+        floatingButtonOpacityPercent: opacityPercent,
+        fontSize: 'm',
+        isFloatingButtonEnabled: true,
+        isKeyboardCompatibilityEnabled: false,
+        isSelectionFollowFingerEnabled: false,
+      });
+    });
+
+    it.each([0, 55, 101, '80', null])('falls back to the default opacity for %p', (opacityPercent) => {
+      expect(
+        service.parsePreference({ value: JSON.stringify({ floatingButtonOpacityPercent: opacityPercent }) })
+      ).toEqual({
+        floatingButtonOpacityPercent: 40,
+        fontSize: 'm',
+        isFloatingButtonEnabled: true,
+        isKeyboardCompatibilityEnabled: false,
+        isSelectionFollowFingerEnabled: false,
+      });
+    });
+
+    it('parses a stored floating button toggle', () => {
+      expect(service.parsePreference({ value: '{"isFloatingButtonEnabled":false}' })).toEqual({
+        floatingButtonOpacityPercent: 40,
+        fontSize: 'm',
+        isFloatingButtonEnabled: false,
+        isKeyboardCompatibilityEnabled: false,
+        isSelectionFollowFingerEnabled: false,
+      });
+    });
+
+    it('falls back to the enabled default for a non-boolean floating button toggle', () => {
+      expect(service.parsePreference({ value: '{"isFloatingButtonEnabled":"false"}' })).toEqual({
+        floatingButtonOpacityPercent: 40,
+        fontSize: 'm',
+        isFloatingButtonEnabled: true,
         isKeyboardCompatibilityEnabled: false,
         isSelectionFollowFingerEnabled: false,
       });
@@ -120,16 +176,32 @@ describe('TerminalPreferenceService', () => {
     it('serializes the preference as stored json', () => {
       expect(
         service.serializePreference({
-          preference: { fontSize: 'xl', isKeyboardCompatibilityEnabled: false, isSelectionFollowFingerEnabled: true },
+          preference: {
+            floatingButtonOpacityPercent: 40,
+            fontSize: 'xl',
+            isFloatingButtonEnabled: true,
+            isKeyboardCompatibilityEnabled: false,
+            isSelectionFollowFingerEnabled: true,
+          },
         })
-      ).toBe('{"fontSize":"xl","isKeyboardCompatibilityEnabled":false,"isSelectionFollowFingerEnabled":true}');
+      ).toBe(
+        '{"floatingButtonOpacityPercent":40,"fontSize":"xl","isFloatingButtonEnabled":true,"isKeyboardCompatibilityEnabled":false,"isSelectionFollowFingerEnabled":true}',
+      );
     });
 
     it('round-trips a stored keyboard compatibility toggle through parse and serialize', () => {
       const parsed = service.parsePreference({ value: '{"isKeyboardCompatibilityEnabled":true}' });
 
       expect(service.serializePreference({ preference: parsed })).toBe(
-        '{"fontSize":"m","isKeyboardCompatibilityEnabled":true,"isSelectionFollowFingerEnabled":false}',
+        '{"floatingButtonOpacityPercent":40,"fontSize":"m","isFloatingButtonEnabled":true,"isKeyboardCompatibilityEnabled":true,"isSelectionFollowFingerEnabled":false}',
+      );
+    });
+
+    it('round-trips the floating button settings through parse and serialize', () => {
+      const parsed = service.parsePreference({ value: '{"floatingButtonOpacityPercent":80,"isFloatingButtonEnabled":false}' });
+
+      expect(service.serializePreference({ preference: parsed })).toBe(
+        '{"floatingButtonOpacityPercent":80,"fontSize":"m","isFloatingButtonEnabled":false,"isKeyboardCompatibilityEnabled":false,"isSelectionFollowFingerEnabled":false}',
       );
     });
   });
@@ -140,12 +212,20 @@ describe('TerminalPreferenceService', () => {
         service.loadPreference({
           storage: createStorage('{"fontSize":"s","isSelectionFollowFingerEnabled":true}'),
         }),
-      ).resolves.toEqual({ fontSize: 's', isKeyboardCompatibilityEnabled: false, isSelectionFollowFingerEnabled: true });
+      ).resolves.toEqual({
+        floatingButtonOpacityPercent: 40,
+        fontSize: 's',
+        isFloatingButtonEnabled: true,
+        isKeyboardCompatibilityEnabled: false,
+        isSelectionFollowFingerEnabled: true,
+      });
     });
 
     it('defaults when nothing is persisted', async () => {
       await expect(service.loadPreference({ storage: createStorage(null) })).resolves.toEqual({
+        floatingButtonOpacityPercent: 40,
         fontSize: 'm',
+        isFloatingButtonEnabled: true,
         isKeyboardCompatibilityEnabled: false,
         isSelectionFollowFingerEnabled: false,
       });
@@ -157,12 +237,18 @@ describe('TerminalPreferenceService', () => {
       const storage = createStorage();
 
       await service.savePreference({
-        preference: { fontSize: 'l', isKeyboardCompatibilityEnabled: false, isSelectionFollowFingerEnabled: false },
+        preference: {
+          floatingButtonOpacityPercent: 40,
+          fontSize: 'l',
+          isFloatingButtonEnabled: true,
+          isKeyboardCompatibilityEnabled: false,
+          isSelectionFollowFingerEnabled: false,
+        },
         storage,
       });
 
       expect(storage.getWrites()).toEqual([
-        '{"fontSize":"l","isKeyboardCompatibilityEnabled":false,"isSelectionFollowFingerEnabled":false}',
+        '{"floatingButtonOpacityPercent":40,"fontSize":"l","isFloatingButtonEnabled":true,"isKeyboardCompatibilityEnabled":false,"isSelectionFollowFingerEnabled":false}',
       ]);
     });
   });

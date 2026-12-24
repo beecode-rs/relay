@@ -51,6 +51,7 @@ The titles link to each feature's section in [resource/docs/features.md](resourc
 - **Extra keys row**: ESC, `~`, TAB, SHIFT, CTRL, ALT, and arrows, plus an F1-F12 layer, with hidden-keyboard input, sticky modifiers and hold-to-repeat arrows.
 - **Text selection** — select text in the terminal, with optional selection-follows-finger.
 - **Pinch to zoom** — adjust the terminal font size with a pinch, or pick a size in settings.
+- **Full screen**: a floating button hides the keyboard, extra keys and header so the terminal fills the screen, even behind the camera cutout.
 - **tmux sessions** — a drawer to switch, create, rename, clone, and delete sessions, so long-running remote programs survive disconnects.
 - **Settings** — light/dark/system theming, terminal preferences, and device-key management (rename or regenerate).
 
@@ -72,6 +73,7 @@ Done:
 - [x] Themed UI (light/dark/system) with settings and about screens
 - [x] Terminal font size setting, adjustable with pinch-to-zoom
 - [x] Terminal text selection, with optional selection-follows-finger
+- [x] Full screen terminal from a floating button, with the button's opacity and visibility set in Settings → Terminal
 - [x] Landscape terminal layout
 - [x] Clean disconnect from the terminal's close action
 - [x] Biometric lock for the app at startup (fingerprint / face unlock), off by default with a Settings → Security toggle

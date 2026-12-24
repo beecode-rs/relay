@@ -4,7 +4,7 @@ import { Platform, StyleSheet, TextInput } from 'react-native';
 
 import { constant } from '@/constants/constant';
 import { modifierInput } from '@/features/terminal/modifier-input';
-import type { TerminalModifierName } from '@/features/terminal/modifier-input';
+import type { ArmedModifiers } from '@/features/terminal/modifier-input';
 
 export type TerminalInputRef = ComponentRef<typeof TextInput>;
 
@@ -30,7 +30,7 @@ const KEYBOARD_TYPE = Platform.select({
 } as const);
 
 export type HiddenKeyboardInputProps = {
-  armedModifier: TerminalModifierName | null;
+  armedModifiers: ArmedModifiers;
   bufferRef?: RefObject<TerminalKeyboardBuffer | null>;
   inputRef?: RefObject<TerminalInputRef | null>;
   isKeyboardCompatibilityEnabled?: boolean;
@@ -88,7 +88,7 @@ const commonPrefixLengthOf = (a: string, b: string): number => {
 };
 
 export function HiddenKeyboardInput({
-  armedModifier,
+  armedModifiers,
   bufferRef,
   inputRef,
   isKeyboardCompatibilityEnabled,
@@ -108,6 +108,10 @@ export function HiddenKeyboardInput({
   const sentLengthRef = useRef(0);
   const onWriteRef = useRef(onWrite);
   const onDraftChangeRef = useRef(onDraftChange);
+  // One boolean for "is anything armed". The flush effect below depends on
+  // it rather than on the array, so a re-render with the same modifiers in a
+  // new array does not run that effect again.
+  const isModifierArmed = armedModifiers.length > 0;
 
   // Keep the latest callbacks reachable from stable functions. Declared first
   // so it runs before the effects below that may flush on the same commit.
@@ -125,11 +129,15 @@ export function HiddenKeyboardInput({
   }, []);
 
   const writeCharacters = (chars: string) => {
-    if (armedModifier === null) {
+    if (!isModifierArmed) {
       onWrite(chars);
       return;
     }
-    onWrite(modifierInput.composeSequence({ modifier: armedModifier, sequence: chars[0] }) + chars.slice(1));
+    const composed = modifierInput.composeSequence({
+      modifiers: modifierInput.toNames(armedModifiers),
+      sequence: chars[0],
+    });
+    onWrite(composed + chars.slice(1));
     onModifierUsed();
   };
 
@@ -175,7 +183,7 @@ export function HiddenKeyboardInput({
       return;
     }
 
-    if (armedModifier !== null) {
+    if (isModifierArmed) {
       // Modifier chords are deliberate single-key actions; they must not sit
       // in a word buffer waiting for a space.
       const chordTail = raw.slice(sentLengthRef.current);
@@ -226,16 +234,18 @@ export function HiddenKeyboardInput({
       sentLengthRef.current = 0;
       applyField('');
     }
-    onWrite('\r');
+    // The return key takes the armed modifiers like every other key.
+    writeCharacters('\r');
   };
 
-  // An armed modifier consumes the very next key, so finish the buffered word
-  // first; otherwise a chord like ctrl+c would land behind a pending word.
+  // A chord goes out at once instead of through the word buffer, so finish
+  // the buffered word the moment a modifier arms; otherwise a chord like
+  // ctrl+c would land behind a pending word.
   useEffect(() => {
-    if (armedModifier !== null) {
+    if (isModifierArmed) {
       flushPending();
     }
-  }, [armedModifier, flushPending]);
+  }, [isModifierArmed, flushPending]);
 
   // Mode toggle from settings: deliver whatever was buffered instead of
   // silently dropping it.

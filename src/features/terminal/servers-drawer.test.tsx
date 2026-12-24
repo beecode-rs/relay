@@ -1,5 +1,6 @@
-import { fireEvent, render } from '@testing-library/react-native';
-import { Alert, StyleSheet } from 'react-native';
+import { act, fireEvent, render } from '@testing-library/react-native';
+import type { RenderResult } from '@testing-library/react-native';
+import { Alert, ScrollView, StyleSheet } from 'react-native';
 
 import { appInfo } from '@/constants/app';
 import { ServersDrawer } from '@/features/terminal/servers-drawer';
@@ -87,6 +88,45 @@ const openSessionMenu = async (
   return renderResult;
 };
 
+const layoutEvent = (height: number, top: number) => {
+  return { nativeEvent: { layout: { height, width: 288, x: 0, y: top } } };
+};
+
+type LaidOutRect = { height: number; testID: string; top: number };
+
+type ListLayout = { contentHeight: number; rects: LaidOutRect[] };
+
+type ListFrame = { contentHeight: number; viewportHeight: number };
+
+// Reports the ScrollView's viewport and content size, the way native layout
+// does.
+const reportListFrame = async (view: RenderResult, frame: ListFrame) => {
+  const list = view.getByTestId('servers-drawer-list');
+  await fireEvent(list, 'layout', layoutEvent(frame.viewportHeight, 0));
+  await act(async () => {
+    list.props.onContentSizeChange(288, frame.contentHeight);
+  });
+};
+
+// Reports every group, body and row with its top inside its parent.
+const layoutRects = async (view: RenderResult, rects: LaidOutRect[]) => {
+  for (const rect of rects) {
+    await fireEvent(view.getByTestId(rect.testID), 'layout', layoutEvent(rect.height, rect.top));
+  }
+};
+
+// Reports the whole open list the way native layout does, all at once.
+const layoutOpenedList = async (view: RenderResult, params: ListLayout & ListFrame) => {
+  await reportListFrame(view, params);
+  await layoutRects(view, params.rects);
+};
+
+const toSessionNames = (count: number): string[] => {
+  return Array.from({ length: count }, (_, index) => {
+    return `s-${String(index + 1).padStart(2, '0')}`;
+  });
+};
+
 describe('ServersDrawer rendering', () => {
   it('renders nothing while closed', async () => {
     const { queryByTestId } = await render(<ServersDrawer {...createProps({ isOpen: false })} />);
@@ -109,9 +149,10 @@ describe('ServersDrawer rendering', () => {
     expect(getByText('solo')).toBeTruthy();
   });
 
-  it('hints that a saved instance is not connected', async () => {
-    const { getByText } = await render(<ServersDrawer {...createProps()} />);
-    expect(getByText('Not connected')).toBeTruthy();
+  it('lists nothing under an instance that is not connected', async () => {
+    const { getByTestId, queryByText } = await render(<ServersDrawer {...createProps()} />);
+    expect(queryByText('Not connected')).toBeNull();
+    expect(getByTestId('servers-drawer-body-profile-c').props.children).toBeNull();
   });
 
   it('shows an empty hint when no instances are saved', async () => {
@@ -140,7 +181,7 @@ describe('ServersDrawer rendering', () => {
           servers: [
             { ...SERVER_A, sessionNames: [], currentSessionName: null, isLoading: true },
             { ...SERVER_B, sessionNames: [], currentSessionName: null, listError: 'listing failed' },
-            SERVER_C,
+            { ...SERVER_C, status: 'connected' },
           ],
         })}
       />
@@ -148,7 +189,7 @@ describe('ServersDrawer rendering', () => {
     expect(getByText('Loading…')).toBeTruthy();
     expect(getByTestId('servers-drawer-loading-profile-a')).toBeTruthy();
     expect(getByText('listing failed')).toBeTruthy();
-    expect(getByText('Not connected')).toBeTruthy();
+    expect(getByText('No tmux sessions')).toBeTruthy();
   });
 
   it('keeps loaded sessions visible while reloading and spins on the instance row', async () => {
@@ -183,6 +224,69 @@ describe('ServersDrawer instance selection', () => {
     expect(getByText('solo')).toBeTruthy();
     await fireEvent.press(getByTestId('servers-drawer-chevron-profile-a'));
     expect(getByText('work')).toBeTruthy();
+  });
+
+  it('offers no fold for an instance that is not connected', async () => {
+    const { getByLabelText, getByTestId, queryByLabelText, queryByTestId } = await render(
+      <ServersDrawer {...createProps()} />
+    );
+    expect(queryByTestId('servers-drawer-chevron-profile-c')).toBeNull();
+    expect(queryByLabelText('Collapse sessions for gamma')).toBeNull();
+    expect(getByTestId('servers-drawer-chevron-profile-a')).toBeTruthy();
+    expect(getByLabelText('Collapse sessions for alpha')).toBeTruthy();
+    expect(getByTestId('servers-drawer-chevron-profile-b')).toBeTruthy();
+  });
+
+  it('offers no fold for an instance that is still connecting', async () => {
+    const { getByTestId, queryByLabelText, queryByTestId } = await render(
+      <ServersDrawer {...createProps({ servers: [SERVER_A, { ...SERVER_B, status: 'connecting' }, SERVER_C] })} />
+    );
+    expect(queryByTestId('servers-drawer-chevron-profile-b')).toBeNull();
+    expect(queryByLabelText('Collapse sessions for beta')).toBeNull();
+    expect(getByTestId('servers-drawer-chevron-profile-a')).toBeTruthy();
+  });
+
+  it('connects an instance that is not connected from its name', async () => {
+    const onSelectServer = jest.fn();
+    const { getByTestId } = await render(<ServersDrawer {...createProps({ onSelectServer })} />);
+    await fireEvent.press(getByTestId('servers-drawer-server-profile-c'));
+    expect(onSelectServer).toHaveBeenCalledWith('profile-c');
+  });
+
+  it('marks the name of a disconnected instance as a button', async () => {
+    const { getAllByLabelText } = await render(<ServersDrawer {...createProps()} />);
+    const connectTargets = getAllByLabelText('Connect instance gamma');
+    expect(connectTargets.map((target) => { return target.props.accessibilityRole; })).toEqual(['button']);
+  });
+
+  it('labels a disconnected instance as connect and a connected one as select', async () => {
+    const { getAllByLabelText, getByLabelText, queryByLabelText } = await render(<ServersDrawer {...createProps()} />);
+    // The name of gamma carries the connect label, and nothing else does.
+    expect(getAllByLabelText('Connect instance gamma')).toHaveLength(1);
+    expect(getByLabelText('Select instance alpha')).toBeTruthy();
+    expect(queryByLabelText('Select instance gamma')).toBeNull();
+    expect(queryByLabelText('Connect instance alpha')).toBeNull();
+  });
+
+  it('shows the body again of a group folded while it was connected', async () => {
+    const props = createProps({ servers: [SERVER_A, SERVER_B] });
+    const view = await render(<ServersDrawer {...props} />);
+    await fireEvent.press(view.getByTestId('servers-drawer-chevron-profile-a'));
+    expect(view.queryByText('work')).toBeNull();
+
+    await view.rerender(
+      <ServersDrawer
+        {...createProps({ servers: [{ ...SERVER_A, sessionNames: [], status: 'disconnected' }, SERVER_B] })}
+      />
+    );
+    expect(view.queryByTestId('servers-drawer-chevron-profile-a')).toBeNull();
+    // Unfolded again, its body is back.
+    expect(view.getByTestId('servers-drawer-body-profile-a')).toBeTruthy();
+
+    // The fold is remembered, so it returns with the connection.
+    await view.rerender(<ServersDrawer {...props} />);
+    expect(view.queryByText('work')).toBeNull();
+    expect(view.getByLabelText('Expand sessions for alpha')).toBeTruthy();
   });
 
   it('selects a session on press', async () => {
@@ -499,5 +603,362 @@ describe('ServersDrawer footer and header', () => {
     const { getByLabelText } = await render(<ServersDrawer {...createProps({ onOpenAbout })} />);
     await fireEvent.press(getByLabelText('Open about'));
     expect(onOpenAbout).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('ServersDrawer open scroll', () => {
+  // Rows are 36 high, a group header 40, a hint such as "No tmux sessions"
+  // 50, and a body ends with 4 of padding, so a group of n sessions is
+  // 40 + 36n + 4. An instance that is not connected lists nothing: its body
+  // is the padding alone, and its group 44.
+  const VIEWPORT_HEIGHT = 400;
+  const ROW_HEIGHT = 36;
+  const HEADER_HEIGHT = 40;
+  const HINT_HEIGHT = 50;
+  const BODY_BOTTOM_PADDING = 4;
+  const LONG_SERVER_A: ServersDrawerServer = {
+    ...SERVER_A,
+    currentSessionName: 's-12',
+    sessionNames: toSessionNames(20),
+  };
+  // Enough sessions below another group to keep a centered header off the end of the list.
+  const TAIL_SERVER: ServersDrawerServer = {
+    ...SERVER_B,
+    currentSessionName: null,
+    displayName: 'delta',
+    profileId: 'profile-d',
+    sessionNames: toSessionNames(6),
+  };
+
+  // The React Native test setup already replaces ScrollView.scrollTo with a
+  // jest.fn, so this is that same function in every test; mockRestore clears
+  // its record of calls between them.
+  const scrollToSpy = jest.spyOn(ScrollView.prototype, 'scrollTo');
+
+  afterEach(() => {
+    scrollToSpy.mockRestore();
+  });
+
+  // Stacks the groups of the given servers top to bottom, the way the list
+  // lays them out, and reports the content height with them.
+  const toListLayout = (servers: ServersDrawerServer[]): ListLayout => {
+    const rects: LaidOutRect[] = [];
+    let groupTop = 0;
+    for (const server of servers) {
+      const isConnected = server.status !== 'disconnected';
+      const isListingRows = isConnected && server.sessionNames.length > 0;
+      const bodyHeight = isListingRows
+        ? server.sessionNames.length * ROW_HEIGHT + BODY_BOTTOM_PADDING
+        : isConnected
+          ? HINT_HEIGHT
+          : BODY_BOTTOM_PADDING;
+      rects.push({
+        height: HEADER_HEIGHT + bodyHeight,
+        testID: `servers-drawer-group-${server.profileId}`,
+        top: groupTop,
+      });
+      rects.push({ height: bodyHeight, testID: `servers-drawer-body-${server.profileId}`, top: HEADER_HEIGHT });
+      if (isListingRows) {
+        server.sessionNames.forEach((sessionName, index) => {
+          rects.push({
+            height: ROW_HEIGHT,
+            testID: `tmux-session-row-${server.profileId}-${sessionName}`,
+            top: index * ROW_HEIGHT,
+          });
+        });
+      }
+      groupTop += HEADER_HEIGHT + bodyHeight;
+    }
+
+    return { contentHeight: groupTop, rects };
+  };
+
+  it('scrolls once to the current session when the drawer opens', async () => {
+    const servers = [LONG_SERVER_A, SERVER_B, SERVER_C];
+    const view = await render(<ServersDrawer {...createProps({ servers })} />);
+    await layoutOpenedList(view, { ...toListLayout(servers), viewportHeight: VIEWPORT_HEIGHT });
+
+    // s-12 is the 12th row: it starts at 40 + 11 x 36 = 436 and its middle
+    // (454) moves to the middle of the viewport (200).
+    expect(scrollToSpy).toHaveBeenCalledTimes(1);
+    expect(scrollToSpy).toHaveBeenCalledWith({ animated: false, y: 254 });
+  });
+
+  it('waits for the listing to deliver a session it does not name yet', async () => {
+    // Creating a session names it before the listing refreshes, and opening
+    // the drawer starts a refresh: the new session is named but not listed.
+    const creatingServer: ServersDrawerServer = {
+      ...SERVER_A,
+      currentSessionName: 's-19',
+      isLoading: true,
+      sessionNames: toSessionNames(18),
+    };
+    const servers = [creatingServer, TAIL_SERVER, SERVER_C];
+    const view = await render(<ServersDrawer {...createProps({ servers })} />);
+    await layoutOpenedList(view, { ...toListLayout(servers), viewportHeight: VIEWPORT_HEIGHT });
+    expect(scrollToSpy).not.toHaveBeenCalled();
+
+    // The listing lands with the new row, last of its instance.
+    const listedServers = [{ ...creatingServer, sessionNames: toSessionNames(19) }, TAIL_SERVER, SERVER_C];
+    await view.rerender(<ServersDrawer {...createProps({ servers: listedServers })} />);
+    await fireEvent(
+      view.getByTestId('tmux-session-row-profile-a-s-19'),
+      'layout',
+      layoutEvent(ROW_HEIGHT, 18 * ROW_HEIGHT)
+    );
+
+    // s-19 starts at 40 + 18 x 36 = 688; its middle (706) moves to the middle
+    // of the viewport (200).
+    expect(scrollToSpy).toHaveBeenCalledTimes(1);
+    expect(scrollToSpy).toHaveBeenCalledWith({ animated: false, y: 506 });
+  });
+
+  it('waits for the list to be measured before scrolling', async () => {
+    const servers = [LONG_SERVER_A, SERVER_B, SERVER_C];
+    const view = await render(<ServersDrawer {...createProps({ servers })} />);
+    const { contentHeight, rects } = toListLayout(servers);
+    await layoutRects(view, rects);
+    expect(scrollToSpy).not.toHaveBeenCalled();
+
+    await reportListFrame(view, { contentHeight, viewportHeight: VIEWPORT_HEIGHT });
+    expect(scrollToSpy).toHaveBeenCalledTimes(1);
+    expect(scrollToSpy).toHaveBeenCalledWith({ animated: false, y: 254 });
+  });
+
+  it('does not scroll without a current instance, nor when one becomes current later', async () => {
+    const servers = [LONG_SERVER_A, SERVER_B, SERVER_C];
+    const view = await render(<ServersDrawer {...createProps({ currentProfileId: null, servers })} />);
+    await layoutOpenedList(view, { ...toListLayout(servers), viewportHeight: VIEWPORT_HEIGHT });
+    expect(scrollToSpy).not.toHaveBeenCalled();
+
+    // An instance that becomes current while the drawer is open must not move
+    // the list under the user.
+    await view.rerender(<ServersDrawer {...createProps({ servers })} />);
+
+    expect(scrollToSpy).not.toHaveBeenCalled();
+  });
+
+  it('treats an omitted current instance like none at all', async () => {
+    const servers = [LONG_SERVER_A, SERVER_B, SERVER_C];
+    const props = createProps({ servers });
+    delete props.currentProfileId;
+    const view = await render(<ServersDrawer {...props} />);
+    await layoutOpenedList(view, { ...toListLayout(servers), viewportHeight: VIEWPORT_HEIGHT });
+    expect(scrollToSpy).not.toHaveBeenCalled();
+
+    await view.rerender(<ServersDrawer {...createProps({ servers })} />);
+
+    expect(scrollToSpy).not.toHaveBeenCalled();
+  });
+
+  it('stays at the top while the current session is on the first screen', async () => {
+    const servers = [{ ...LONG_SERVER_A, currentSessionName: 's-02' }, SERVER_B, SERVER_C];
+    const view = await render(<ServersDrawer {...createProps({ servers })} />);
+    await layoutOpenedList(view, { ...toListLayout(servers), viewportHeight: VIEWPORT_HEIGHT });
+
+    expect(scrollToSpy).not.toHaveBeenCalled();
+  });
+
+  it('stays at the top while the whole list fits the viewport', async () => {
+    const servers = [SERVER_A, SERVER_B, SERVER_C];
+    const view = await render(<ServersDrawer {...createProps({ servers })} />);
+    await layoutOpenedList(view, { ...toListLayout(servers), viewportHeight: VIEWPORT_HEIGHT });
+
+    expect(scrollToSpy).not.toHaveBeenCalled();
+  });
+
+  it('clamps to the end of the content for the last session of the last instance', async () => {
+    const servers = [LONG_SERVER_A, SERVER_C, { ...SERVER_B, currentSessionName: 'solo' }];
+    const view = await render(
+      <ServersDrawer {...createProps({ currentProfileId: 'profile-b', servers })} />
+    );
+    const { contentHeight, rects } = toListLayout(servers);
+    await layoutOpenedList(view, { contentHeight, rects, viewportHeight: VIEWPORT_HEIGHT });
+
+    expect(scrollToSpy).toHaveBeenCalledTimes(1);
+    expect(scrollToSpy).toHaveBeenCalledWith({ animated: false, y: contentHeight - VIEWPORT_HEIGHT });
+    expect(contentHeight - VIEWPORT_HEIGHT).toBe(488);
+  });
+
+  it('centers the group header when the current instance has no current session', async () => {
+    const servers = [
+      LONG_SERVER_A,
+      { ...SERVER_B, currentSessionName: null, sessionNames: toSessionNames(12) },
+      SERVER_C,
+    ];
+    const view = await render(
+      <ServersDrawer {...createProps({ currentProfileId: 'profile-b', servers })} />
+    );
+    await layoutOpenedList(view, { ...toListLayout(servers), viewportHeight: VIEWPORT_HEIGHT });
+
+    // The beta header starts at 764, under alpha's 20 sessions, and its
+    // middle (784) moves to the middle of the viewport (200).
+    expect(scrollToSpy).toHaveBeenCalledTimes(1);
+    expect(scrollToSpy).toHaveBeenCalledWith({ animated: false, y: 584 });
+  });
+
+  it('centers the group header when the current session is no longer listed', async () => {
+    const servers = [
+      LONG_SERVER_A,
+      { ...SERVER_B, currentSessionName: 'gone', sessionNames: toSessionNames(12) },
+      SERVER_C,
+    ];
+    const view = await render(
+      <ServersDrawer {...createProps({ currentProfileId: 'profile-b', servers })} />
+    );
+    await layoutOpenedList(view, { ...toListLayout(servers), viewportHeight: VIEWPORT_HEIGHT });
+
+    expect(scrollToSpy).toHaveBeenCalledTimes(1);
+    expect(scrollToSpy).toHaveBeenCalledWith({ animated: false, y: 584 });
+  });
+
+  it('opens on the header when the current session name is stale', async () => {
+    // A name a finished listing does not know has no row coming, as on an
+    // instance that is not connected: the header is the closest to it.
+    const servers = [
+      LONG_SERVER_A,
+      { ...SERVER_C, currentSessionName: 'stale' },
+      { ...SERVER_B, sessionNames: toSessionNames(12) },
+    ];
+    const view = await render(<ServersDrawer {...createProps({ currentProfileId: 'profile-c', servers })} />);
+    const { contentHeight, rects } = toListLayout(servers);
+    await layoutOpenedList(view, {
+      contentHeight,
+      rects: rects.filter((rect) => {
+        return !rect.testID.startsWith('tmux-session-row-');
+      }),
+      viewportHeight: VIEWPORT_HEIGHT,
+    });
+
+    // gamma's header starts at 764, under alpha's 20 sessions, and its middle
+    // (784) moves to the middle of the viewport (200).
+    expect(scrollToSpy).toHaveBeenCalledTimes(1);
+    expect(scrollToSpy).toHaveBeenCalledWith({ animated: false, y: 584 });
+  });
+
+  it('opens on the header of the current instance when its group is folded', async () => {
+    const servers = [LONG_SERVER_A, { ...SERVER_B, currentSessionName: 'solo' }, SERVER_C, TAIL_SERVER];
+    const view = await render(<ServersDrawer {...createProps({ currentProfileId: 'profile-b', servers })} />);
+    await fireEvent.press(view.getByTestId('servers-drawer-chevron-profile-b'));
+    expect(view.queryByTestId('servers-drawer-body-profile-b')).toBeNull();
+
+    // A folded group is no more than its header. Under alpha's 764 it is 40
+    // high, and gamma (44) and delta (260) follow: 1108 in all.
+    await reportListFrame(view, { contentHeight: 1108, viewportHeight: VIEWPORT_HEIGHT });
+    await fireEvent(view.getByTestId('servers-drawer-group-profile-b'), 'layout', layoutEvent(HEADER_HEIGHT, 764));
+
+    // The header's middle (784) moves to the middle of the viewport (200).
+    expect(scrollToSpy).toHaveBeenCalledTimes(1);
+    expect(scrollToSpy).toHaveBeenCalledWith({ animated: false, y: 584 });
+  });
+
+  it('counts a collapsed group as folded only while its instance is connected', async () => {
+    const currentServer = { ...SERVER_B, currentSessionName: 'solo' };
+    const servers = [LONG_SERVER_A, currentServer, SERVER_C, TAIL_SERVER];
+    const view = await render(<ServersDrawer {...createProps({ currentProfileId: 'profile-b', servers })} />);
+    await fireEvent.press(view.getByTestId('servers-drawer-chevron-profile-b'));
+    expect(view.queryByTestId('servers-drawer-body-profile-b')).toBeNull();
+
+    // Disconnected, the same instance is not folded any more: its body is
+    // drawn, and the header is measured down to that body.
+    const disconnectedServers: ServersDrawerServer[] = [
+      LONG_SERVER_A,
+      { ...currentServer, currentSessionName: null, status: 'disconnected' },
+      SERVER_C,
+      TAIL_SERVER,
+    ];
+    await view.rerender(
+      <ServersDrawer {...createProps({ currentProfileId: 'profile-b', servers: disconnectedServers })} />
+    );
+    expect(view.getByTestId('servers-drawer-body-profile-b')).toBeTruthy();
+    await layoutOpenedList(view, { ...toListLayout(disconnectedServers), viewportHeight: VIEWPORT_HEIGHT });
+
+    // beta's header starts at 764 and reaches down to its body at 40: its
+    // middle (784) moves to the middle of the viewport (200). Taken for
+    // folded, the whole 44 high group would be centered instead (586).
+    expect(scrollToSpy).toHaveBeenCalledTimes(1);
+    expect(scrollToSpy).toHaveBeenCalledWith({ animated: false, y: 584 });
+
+    // Connected again, it is folded as before.
+    await view.rerender(<ServersDrawer {...createProps({ currentProfileId: 'profile-b', servers })} />);
+    expect(view.queryByTestId('servers-drawer-body-profile-b')).toBeNull();
+    expect(scrollToSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it('never scrolls again after the open scroll', async () => {
+    const servers = [LONG_SERVER_A, SERVER_B, SERVER_C];
+    const props = createProps({ servers });
+    const view = await render(<ServersDrawer {...props} />);
+    const layout = toListLayout(servers);
+    await layoutOpenedList(view, { ...layout, viewportHeight: VIEWPORT_HEIGHT });
+    expect(scrollToSpy).toHaveBeenCalledTimes(1);
+
+    // A listing refresh moves rows and grows the list, and the dot legend
+    // toggle then shrinks the viewport: the user's list stays where it is.
+    const grownServers = [LONG_SERVER_A, { ...SERVER_B, sessionNames: toSessionNames(5) }, SERVER_C];
+    await view.rerender(<ServersDrawer {...createProps({ servers: grownServers })} />);
+    await layoutOpenedList(view, { ...toListLayout(grownServers), viewportHeight: VIEWPORT_HEIGHT });
+    await fireEvent.press(view.getByTestId('tmux-dot-legend-toggle'));
+    await fireEvent(view.getByTestId('servers-drawer-list'), 'layout', layoutEvent(300, 0));
+
+    expect(scrollToSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not chase the current session when later layouts move it off the first screen', async () => {
+    const currentServer = { ...LONG_SERVER_A, currentSessionName: 's-02' };
+    const firstServers = [SERVER_B, currentServer, SERVER_C];
+    const view = await render(<ServersDrawer {...createProps({ servers: firstServers })} />);
+    await layoutOpenedList(view, { ...toListLayout(firstServers), viewportHeight: VIEWPORT_HEIGHT });
+    expect(scrollToSpy).not.toHaveBeenCalled();
+
+    // A listing refresh adds sessions to the instance above: s-02 now starts
+    // at 404 + 40 + 36 = 480, past the 400 high viewport.
+    const grownServers = [{ ...SERVER_B, sessionNames: toSessionNames(10) }, currentServer, SERVER_C];
+    await view.rerender(<ServersDrawer {...createProps({ servers: grownServers })} />);
+    await layoutOpenedList(view, { ...toListLayout(grownServers), viewportHeight: VIEWPORT_HEIGHT });
+
+    expect(scrollToSpy).not.toHaveBeenCalled();
+  });
+
+  it('scrolls again on the next open, to the session current then', async () => {
+    const firstServers = [LONG_SERVER_A, SERVER_B, SERVER_C];
+    const view = await render(<ServersDrawer {...createProps({ servers: firstServers })} />);
+    await layoutOpenedList(view, { ...toListLayout(firstServers), viewportHeight: VIEWPORT_HEIGHT });
+    expect(scrollToSpy).toHaveBeenCalledTimes(1);
+
+    await view.rerender(<ServersDrawer {...createProps({ isOpen: false, servers: firstServers })} />);
+    expect(view.queryByTestId('servers-drawer-list')).toBeNull();
+
+    // gamma now sits above alpha, and the user is in another of alpha's
+    // sessions.
+    const nextServers = [SERVER_C, { ...LONG_SERVER_A, currentSessionName: 's-15' }, SERVER_B];
+    await view.rerender(<ServersDrawer {...createProps({ servers: nextServers })} />);
+    await layoutOpenedList(view, { ...toListLayout(nextServers), viewportHeight: VIEWPORT_HEIGHT });
+
+    // s-15 of alpha starts at 44 + 40 + 14 x 36 = 588; its middle (606)
+    // moves to the middle of the viewport (200).
+    expect(scrollToSpy).toHaveBeenCalledTimes(2);
+    expect(scrollToSpy).toHaveBeenLastCalledWith({ animated: false, y: 406 });
+  });
+
+  it('waits for the list frame of the new open after a reopen', async () => {
+    const servers = [LONG_SERVER_A, SERVER_B, SERVER_C];
+    const { contentHeight, rects } = toListLayout(servers);
+    const view = await render(<ServersDrawer {...createProps({ servers })} />);
+    await layoutOpenedList(view, { contentHeight, rects, viewportHeight: VIEWPORT_HEIGHT });
+    expect(scrollToSpy).toHaveBeenCalledTimes(1);
+
+    await view.rerender(<ServersDrawer {...createProps({ isOpen: false, servers })} />);
+    expect(view.queryByTestId('servers-drawer-list')).toBeNull();
+    await view.rerender(<ServersDrawer {...createProps({ servers })} />);
+
+    // The rows report before the list does: the frame of the previous open
+    // must not be used for this one.
+    await layoutRects(view, rects);
+    expect(scrollToSpy).toHaveBeenCalledTimes(1);
+
+    await reportListFrame(view, { contentHeight, viewportHeight: VIEWPORT_HEIGHT });
+    expect(scrollToSpy).toHaveBeenCalledTimes(2);
+    expect(scrollToSpy).toHaveBeenLastCalledWith({ animated: false, y: 254 });
   });
 });

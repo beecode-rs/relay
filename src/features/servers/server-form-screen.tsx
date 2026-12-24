@@ -537,10 +537,16 @@ export function ServerFormScreen({
         bottomOffset={16}
         contentContainerStyle={[
           styles.scrollContent,
-          // Keep the actions clear of the Android software nav bar (edge-to-edge).
-          { paddingBottom: Math.max(safeAreaInsets.bottom, 16) },
+          // Keep the actions clear of the Android software nav bar (edge-to-edge),
+          // and the fields clear of a camera cutout on a screen edge in landscape.
+          {
+            paddingBottom: Math.max(safeAreaInsets.bottom, 16),
+            paddingLeft: 16 + safeAreaInsets.left,
+            paddingRight: 16 + safeAreaInsets.right,
+          },
         ]}
         keyboardShouldPersistTaps="handled"
+        testID="server-form-scroll"
       >
         <ThemedText type="subtitle">{isEditing ? 'Edit Instance' : 'Add Instance'}</ThemedText>
 

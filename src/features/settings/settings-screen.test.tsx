@@ -238,7 +238,13 @@ describe('SettingsScreen', () => {
 
     await waitFor(() => {
       expect(terminalStorage.getWrites()).toEqual([
-        JSON.stringify({ fontSize: 'xl', isKeyboardCompatibilityEnabled: false, isSelectionFollowFingerEnabled: false }),
+        JSON.stringify({
+          floatingButtonOpacityPercent: 40,
+          fontSize: 'xl',
+          isFloatingButtonEnabled: true,
+          isKeyboardCompatibilityEnabled: false,
+          isSelectionFollowFingerEnabled: false,
+        }),
       ]);
     });
   });
@@ -251,7 +257,13 @@ describe('SettingsScreen', () => {
 
     await waitFor(() => {
       expect(terminalStorage.getWrites()).toEqual([
-        JSON.stringify({ fontSize: 'm', isKeyboardCompatibilityEnabled: true, isSelectionFollowFingerEnabled: false }),
+        JSON.stringify({
+          floatingButtonOpacityPercent: 40,
+          fontSize: 'm',
+          isFloatingButtonEnabled: true,
+          isKeyboardCompatibilityEnabled: true,
+          isSelectionFollowFingerEnabled: false,
+        }),
       ]);
     });
   });
@@ -264,7 +276,75 @@ describe('SettingsScreen', () => {
 
     await waitFor(() => {
       expect(terminalStorage.getWrites()).toEqual([
-        JSON.stringify({ fontSize: 'm', isKeyboardCompatibilityEnabled: false, isSelectionFollowFingerEnabled: true }),
+        JSON.stringify({
+          floatingButtonOpacityPercent: 40,
+          fontSize: 'm',
+          isFloatingButtonEnabled: true,
+          isKeyboardCompatibilityEnabled: false,
+          isSelectionFollowFingerEnabled: true,
+        }),
+      ]);
+    });
+  });
+
+  it('renders the floating button rows with the button on by default', async () => {
+    await renderScreen(createStorage());
+
+    expect(screen.getByText('Floating button')).toBeTruthy();
+    expect(screen.getByText('Floating button opacity')).toBeTruthy();
+    expect(screen.getByTestId('floating-button-opacity-menu-anchor')).toBeTruthy();
+    expect(screen.getByText('40%')).toBeTruthy();
+    await waitFor(() => {
+      expect(screen.getByTestId('floating-button-switch').props.value).toBe(true);
+    });
+  });
+
+  it('reflects a persisted disabled floating button', async () => {
+    await renderScreen(createStorage(), createTerminalStorage('{"isFloatingButtonEnabled":false}'));
+
+    await waitFor(() => {
+      expect(screen.getByTestId('floating-button-switch').props.value).toBe(false);
+    });
+  });
+
+  it('persists turning the floating button off', async () => {
+    const terminalStorage = createTerminalStorage();
+    await renderScreen(createStorage(), terminalStorage);
+
+    await fireEvent(screen.getByTestId('floating-button-switch'), 'valueChange', false);
+
+    await waitFor(() => {
+      expect(terminalStorage.getWrites()).toEqual([
+        JSON.stringify({
+          floatingButtonOpacityPercent: 40,
+          fontSize: 'm',
+          isFloatingButtonEnabled: false,
+          isKeyboardCompatibilityEnabled: false,
+          isSelectionFollowFingerEnabled: false,
+        }),
+      ]);
+    });
+  });
+
+  it('persists a selected floating button opacity', async () => {
+    const terminalStorage = createTerminalStorage();
+    await renderScreen(createStorage(), terminalStorage);
+
+    await fireEvent.press(screen.getByTestId('floating-button-opacity-menu-anchor'));
+    await waitFor(() => {
+      expect(screen.getByTestId('floating-button-opacity-option-80')).toBeTruthy();
+    });
+    await fireEvent.press(screen.getByTestId('floating-button-opacity-option-80'));
+
+    await waitFor(() => {
+      expect(terminalStorage.getWrites()).toEqual([
+        JSON.stringify({
+          floatingButtonOpacityPercent: 80,
+          fontSize: 'm',
+          isFloatingButtonEnabled: true,
+          isKeyboardCompatibilityEnabled: false,
+          isSelectionFollowFingerEnabled: false,
+        }),
       ]);
     });
   });

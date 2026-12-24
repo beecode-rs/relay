@@ -1,9 +1,9 @@
-import { act, fireEvent, render, screen, waitFor } from '@testing-library/react-native';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react-native';
 import * as Clipboard from 'expo-clipboard';
 import { router } from 'expo-router';
 import { type ComponentProps } from 'react';
 import { Alert, AppState, Dimensions, Keyboard, Platform, StyleSheet } from 'react-native';
-import type { AppStateStatus, EmitterSubscription, KeyboardEvent } from 'react-native';
+import type { AppStateStatus, EmitterSubscription, KeyboardEvent, ViewStyle } from 'react-native';
 
 import { constant } from '@/constants/constant';
 import { TerminalPreferenceProvider } from '@/components/terminal-preference-context';
@@ -44,14 +44,19 @@ jest.mock('@/services/connection/connect-options', () => {
   return { serverConnectOptions: { build: jest.fn() } };
 });
 
-const mockSafeArea = { bottom: 0 };
+const mockSafeArea = { bottom: 0, left: 0, right: 0, top: 0 };
 
 jest.mock('react-native-safe-area-context', () => {
   return {
     useSafeAreaInsets: () => {
-      return { bottom: mockSafeArea.bottom, left: 0, right: 0, top: 0 };
+      return { ...mockSafeArea };
     },
   };
+});
+
+jest.mock('react-native-paper', () => {
+  // eslint-disable-next-line @typescript-eslint/no-require-imports -- jest.mock factory cannot reference out-of-scope imports
+  return require('../../../jest/paper-fab-stub').createPaperModuleWithFabStub();
 });
 
 jest.mock('@expo-google-fonts/jetbrains-mono', () => {
@@ -930,6 +935,74 @@ describe('TerminalScreen input wiring', () => {
     expect(session.writes).toEqual(['Cd']);
   });
 
+  it('composes two one-shot modifiers into the next extra key and consumes both', async () => {
+    const session = createFakeSession();
+    await renderScreen(session);
+    await act(async () => {
+      session.emitState({ status: 'connected' });
+    });
+    await fireEvent.press(screen.getByRole('button', { name: 'CTRL' }));
+    await fireEvent.press(screen.getByRole('button', { name: 'ALT' }));
+    await fireEvent.press(screen.getByRole('button', { name: '/' }));
+    expect(session.writes).toEqual(['\x1b\x0f']);
+    await fireEvent.press(screen.getByRole('button', { name: '/' }));
+    expect(session.writes).toEqual(['\x1b\x0f', '/']);
+  });
+
+  it('keeps a sticky ctrl armed while a one-shot shift next to it is consumed', async () => {
+    const session = createFakeSession();
+    await renderScreen(session);
+    await act(async () => {
+      session.emitState({ status: 'connected' });
+    });
+    await fireEvent(screen.getByRole('button', { name: 'CTRL' }), 'longPress');
+    await fireEvent.press(screen.getByRole('button', { name: 'SHIFT' }));
+    expect(screen.getByTestId('extra-key-sticky-ctrl')).toBeTruthy();
+    expect(screen.queryByTestId('extra-key-sticky-shift')).toBeNull();
+    await fireEvent.press(screen.getByRole('button', { name: '/' }));
+    expect(session.writes).toEqual(['\x1f']);
+    expect(screen.getByTestId('extra-key-sticky-ctrl')).toBeTruthy();
+    expect(screen.queryByTestId('extra-key-sticky-shift')).toBeNull();
+    await fireEvent.press(screen.getByRole('button', { name: '/' }));
+    expect(session.writes).toEqual(['\x1f', '\x0f']);
+  });
+
+  it('disarms only the modifier that is tapped while the others stay armed', async () => {
+    const session = createFakeSession();
+    await renderScreen(session);
+    await act(async () => {
+      session.emitState({ status: 'connected' });
+    });
+    await fireEvent.press(screen.getByRole('button', { name: 'CTRL' }));
+    await fireEvent.press(screen.getByRole('button', { name: 'ALT' }));
+    await fireEvent.press(screen.getByRole('button', { name: 'CTRL' }));
+    expect(screen.getByRole('button', { name: 'CTRL' }).props.style).not.toContainEqual(
+      expect.objectContaining({ backgroundColor: '#5c5c8a' })
+    );
+    expect(screen.getByRole('button', { name: 'ALT' }).props.style).toContainEqual(
+      expect.objectContaining({ backgroundColor: '#5c5c8a' })
+    );
+    await fireEvent.press(screen.getByRole('button', { name: '/' }));
+    expect(session.writes).toEqual(['\x1b/']);
+    await fireEvent.press(screen.getByRole('button', { name: '/' }));
+    expect(session.writes).toEqual(['\x1b/', '/']);
+  });
+
+  it('keeps both modifiers when two are tapped before the screen re-renders', async () => {
+    const session = createFakeSession();
+    await renderScreen(session);
+    await act(async () => {
+      session.emitState({ status: 'connected' });
+    });
+    // No await between the two presses: both land on the same render.
+    await act(async () => {
+      fireEvent.press(screen.getByRole('button', { name: 'CTRL' }));
+      fireEvent.press(screen.getByRole('button', { name: 'ALT' }));
+    });
+    await fireEvent.press(screen.getByRole('button', { name: '/' }));
+    expect(session.writes).toEqual(['\x1b\x0f']);
+  });
+
   it('repeats a held arrow key until it is released', async () => {
     jest.useFakeTimers();
     try {
@@ -1725,9 +1798,9 @@ describe('TerminalScreen multiple servers', () => {
 
     expect(sessionB.endedCount).toBe(1);
     expect(sessionA.endedCount).toBe(0);
-    // The saved instance stays in the drawer, now marked as not connected.
+    // The saved instance stays in the drawer, its name now offered as a connect.
     await waitFor(() => {
-      expect(screen.getByText('Not connected')).toBeTruthy();
+      expect(screen.getByLabelText('Connect instance beta')).toBeTruthy();
     });
     expect(screen.getByTestId(`servers-drawer-server-${PROFILE_ID}`)).toBeTruthy();
     expect(router.dismissTo).not.toHaveBeenCalled();
@@ -1769,7 +1842,7 @@ describe('TerminalScreen multiple servers', () => {
     });
     // The connection is gone but the saved instance remains listed.
     expect(screen.getByTestId(`servers-drawer-server-${PROFILE_B}`)).toBeTruthy();
-    expect(screen.getByText('Not connected')).toBeTruthy();
+    expect(screen.getByLabelText('Connect instance beta')).toBeTruthy();
   });
 });
 
@@ -1909,7 +1982,9 @@ describe('TerminalScreen instance management', () => {
     });
     await openDrawer();
     expect(screen.getByTestId(`servers-drawer-server-${PROFILE_B}`)).toBeTruthy();
-    expect(screen.getByText('Not connected')).toBeTruthy();
+    // Listed by name only: an instance that is not connected has no rows under it.
+    expect(screen.getByLabelText('Connect instance beta')).toBeTruthy();
+    expect(screen.queryByText('Not connected')).toBeNull();
 
     await fireEvent.press(screen.getByTestId(`servers-drawer-server-${PROFILE_B}`));
 
@@ -2376,7 +2451,13 @@ describe('TerminalScreen font size preference', () => {
 
     await waitFor(() => {
       expect(terminalStorage.getWrites()).toEqual([
-        JSON.stringify({ fontSize: 'l', isKeyboardCompatibilityEnabled: false, isSelectionFollowFingerEnabled: false }),
+        JSON.stringify({
+          floatingButtonOpacityPercent: 40,
+          fontSize: 'l',
+          isFloatingButtonEnabled: true,
+          isKeyboardCompatibilityEnabled: false,
+          isSelectionFollowFingerEnabled: false,
+        }),
       ]);
     });
     expect(StyleSheet.flatten(screen.getByTestId('terminal-probe').props.style).fontSize).toBe(16);
@@ -2437,6 +2518,166 @@ describe('TerminalScreen keyboard compatibility mode', () => {
       `${constant.keyboard.sentinel}gi`,
     );
     expect(session.writes).toEqual(['gi']);
+  });
+});
+
+describe('TerminalScreen floating button', () => {
+  const renderScreenWithPreference = async (session: FakeSession, storedPreference: string | null = null) => {
+    await render(
+      <TerminalPreferenceProvider storage={createTerminalStorage(storedPreference)}>
+        <TerminalScreen
+          activeServerStore={createActiveServerStore().store}
+          lastSessionStore={createLastSessionStore().store}
+          listProfiles={async () => {
+            return [toProfileOf(CONNECT_OPTIONS)];
+          }}
+          loadConnectOptions={createLoaderWith(CONNECT_OPTIONS)}
+          registry={createFakeRegistry(session)}
+        />
+      </TerminalPreferenceProvider>,
+    );
+    await waitFor(() => {
+      expect(screen.getByText('red')).toBeTruthy();
+    });
+  };
+
+  const floatingButtonStyle = (): ViewStyle => {
+    return StyleSheet.flatten(screen.getByTestId('terminal-floating-button').props.style) as ViewStyle;
+  };
+
+  const screenStyle = (): ViewStyle => {
+    return StyleSheet.flatten(screen.getByTestId('terminal-screen').props.style) as ViewStyle;
+  };
+
+  afterEach(() => {
+    jest.restoreAllMocks();
+    mockSafeArea.left = 0;
+    mockSafeArea.right = 0;
+    mockSafeArea.top = 0;
+  });
+
+  it('shows the floating button at the default opacity, riding on the terminal surface', async () => {
+    const session = createFakeSession('connected', CONNECT_OPTIONS);
+    await renderScreen(session);
+
+    const floatingButton = screen.getByTestId('terminal-floating-button');
+    expect(floatingButton.props.accessibilityLabel).toBe('Enter full screen');
+    // Below the header the terminal surface is clear of the status bar, so the button only keeps its own margin.
+    expect(floatingButtonStyle()).toMatchObject({ opacity: 0.4, right: 16, top: 8 });
+    expect(within(screen.getByTestId('terminal-area')).getByTestId('terminal-floating-button')).toBe(floatingButton);
+  });
+
+  it('does not render the floating button once it is disabled in the preference', async () => {
+    const session = createFakeSession('connected', CONNECT_OPTIONS);
+    await renderScreenWithPreference(session, '{"isFloatingButtonEnabled":false}');
+
+    await waitFor(() => {
+      expect(screen.queryByTestId('terminal-floating-button')).toBeNull();
+    });
+    expect(screen.getByTestId('extra-keys-bar')).toBeTruthy();
+  });
+
+  it('dismisses the keyboard and drops its inset when entering full screen', async () => {
+    const keyboardListeners = captureKeyboardListeners();
+    const dismissSpy = jest.spyOn(Keyboard, 'dismiss').mockImplementation(() => {
+      return undefined;
+    });
+    const session = createFakeSession('connected', CONNECT_OPTIONS);
+    await renderScreen(session);
+    await act(async () => {
+      keyboardListeners.keyboardDidShow?.(keyboardShowEvent(315));
+    });
+    expect(screenStyle().paddingBottom).toBe(315);
+
+    await fireEvent.press(screen.getByTestId('terminal-floating-button'));
+    // The system reports the keyboard gone after the dismissal.
+    await act(async () => {
+      keyboardListeners.keyboardDidHide?.({} as KeyboardEvent);
+    });
+
+    expect(dismissSpy).toHaveBeenCalledTimes(1);
+    expect(screenStyle().paddingBottom).toBe(0);
+  });
+
+  it('hides the extra keys and the header in full screen and keeps the terminal', async () => {
+    const session = createFakeSession('connected', CONNECT_OPTIONS);
+    await renderScreen(session);
+    expect(screen.getByRole('button', { name: 'Instances' })).toBeTruthy();
+    expect(screen.getByTestId('extra-keys-bar')).toBeTruthy();
+
+    await fireEvent.press(screen.getByTestId('terminal-floating-button'));
+
+    expect(screen.queryByTestId('extra-keys-bar')).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Toggle keyboard' })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Instances' })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Disconnect' })).toBeNull();
+    expect(screen.queryByText('example.com')).toBeNull();
+    // The terminal itself, and the way back, stay.
+    expect(screen.getByText('red')).toBeTruthy();
+    expect(screen.getByTestId('terminal-floating-button').props.accessibilityLabel).toBe('Exit full screen');
+  });
+
+  it('restores the header and extra keys when leaving full screen', async () => {
+    const dismissSpy = jest.spyOn(Keyboard, 'dismiss').mockImplementation(() => {
+      return undefined;
+    });
+    const session = createFakeSession('connected', CONNECT_OPTIONS);
+    await renderScreen(session);
+    await fireEvent.press(screen.getByTestId('terminal-floating-button'));
+
+    await fireEvent.press(screen.getByTestId('terminal-floating-button'));
+
+    expect(screen.getByTestId('extra-keys-bar')).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Instances' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Disconnect' })).toBeTruthy();
+    expect(screen.getByText('example.com')).toBeTruthy();
+    expect(screen.getByTestId('terminal-floating-button').props.accessibilityLabel).toBe('Enter full screen');
+    // Leaving full screen leaves the keyboard alone.
+    expect(dismissSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it('applies the configured opacity to the floating button', async () => {
+    const session = createFakeSession('connected', CONNECT_OPTIONS);
+    await renderScreenWithPreference(session, '{"floatingButtonOpacityPercent":80}');
+
+    await waitFor(() => {
+      expect(floatingButtonStyle().opacity).toBe(0.8);
+    });
+  });
+
+  it('drops the top inset in full screen and keeps the button below the camera cutout', async () => {
+    mockSafeArea.top = 47;
+    const session = createFakeSession('connected', CONNECT_OPTIONS);
+    await renderScreen(session);
+    expect(floatingButtonStyle().top).toBe(8);
+
+    await fireEvent.press(screen.getByTestId('terminal-floating-button'));
+
+    // The header was the only thing padding the screen from the top, and it is gone: the terminal now runs under the status bar and cutout.
+    expect(screen.queryByRole('button', { name: 'Instances' })).toBeNull();
+    expect(screenStyle().paddingTop).toBeUndefined();
+    expect(floatingButtonStyle().top).toBe(55);
+  });
+
+  it('drops the landscape side insets in full screen and keeps the button beside a side cutout', async () => {
+    mockSafeArea.left = 44;
+    mockSafeArea.right = 44;
+    const session = createFakeSession('connected', CONNECT_OPTIONS);
+    await renderScreen(session);
+    await act(async () => {
+      Dimensions.set(LANDSCAPE_DIMENSIONS);
+    });
+    expect(screenStyle()).toMatchObject({ paddingLeft: 44, paddingRight: 44 });
+    // The extra keys strip stands beside the terminal in landscape, so the button must not sit on top of it.
+    expect(within(screen.getByTestId('extra-keys-bar')).queryByTestId('terminal-floating-button')).toBeNull();
+    expect(floatingButtonStyle().right).toBe(16);
+
+    await fireEvent.press(screen.getByTestId('terminal-floating-button'));
+
+    const fullscreenStyle = screenStyle();
+    expect(fullscreenStyle.paddingLeft).toBeUndefined();
+    expect(fullscreenStyle.paddingRight).toBeUndefined();
+    expect(floatingButtonStyle().right).toBe(60);
   });
 });
 
