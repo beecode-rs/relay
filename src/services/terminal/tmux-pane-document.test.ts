@@ -43,6 +43,8 @@ describe('tmuxPaneDocumentUtil.toDocument', () => {
     expect(document.screenTopLine).toBe(3);
     expect(document.snapshot.firstLine).toBe(0);
     expect(document.snapshot.cursor.y).toBe(-1);
+    // The pane, not the whole screen, is the grid of the document.
+    expect(document.snapshot.columnCount).toBe(20);
   });
 
   it('maps the live screen onto the copy-mode window', async () => {

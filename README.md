@@ -50,6 +50,7 @@ The titles link to each feature's section in [resource/docs/features.md](resourc
 - **Terminal** — an interactive xterm-256color PTY shell with live resize and a dedicated landscape layout.
 - **Extra keys row**: ESC, `~`, TAB, SHIFT, CTRL, ALT, and arrows, plus an F1-F12 layer, with hidden-keyboard input, sticky modifiers and hold-to-repeat arrows.
 - **Text selection** — select text in the terminal, with optional selection-follows-finger.
+- **Tap to click**: inside a program that tracks the mouse (opencode, vim, tmux with mouse on), a tap reaches the remote side as a left click on the tapped cell.
 - **Pinch to zoom** — adjust the terminal font size with a pinch, or pick a size in settings.
 - **Full screen**: a floating button hides the keyboard, extra keys and header so the terminal fills the screen, even behind the camera cutout.
 - **tmux sessions** — a drawer to switch, create, rename, clone, and delete sessions, so long-running remote programs survive disconnects.
@@ -73,6 +74,7 @@ Done:
 - [x] Themed UI (light/dark/system) with settings and about screens
 - [x] Terminal font size setting, adjustable with pinch-to-zoom
 - [x] Terminal text selection, with optional selection-follows-finger
+- [x] Tap to click inside programs that track the mouse
 - [x] Full screen terminal from a floating button, with the button's opacity and visibility set in Settings → Terminal
 - [x] Landscape terminal layout
 - [x] Clean disconnect from the terminal's close action

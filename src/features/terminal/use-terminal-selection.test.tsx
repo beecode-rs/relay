@@ -17,6 +17,7 @@ const snapshotOf = (
   options: { firstLine?: number; isAlternateBuffer?: boolean } = {}
 ): TerminalSnapshot => {
   return {
+    columnCount: 80,
     cursor: { x: 0, y: 0 },
     firstLine: options.firstLine ?? 0,
     isAlternateBuffer: options.isAlternateBuffer ?? false,
@@ -129,11 +130,112 @@ describe('useTerminalSelection', () => {
     await act(async () => {
       current().moveActiveMarkerTo({ col: 12, line: 0 });
     });
+    // Column 12 lies past the row's text: the marker stays there rather than
+    // snapping back onto the last character.
     expect(current().selection).toEqual({
       activeMarker: 'to',
       from: { col: 10, line: 0 },
-      to: { col: 11, line: 0 },
+      to: { col: 12, line: 0 },
     });
+  });
+
+  it('keeps the marker column while it moves over a shorter row', async () => {
+    const { current } = await renderSelectionHook(
+      snapshotOf([rowOf('short'), rowOf('a much longer line of text'), rowOf('short')])
+    );
+    await act(async () => {
+      current().startAtPosition({ col: 0, line: 0 });
+    });
+    await act(async () => {
+      current().moveActiveMarkerTo({ col: 26, line: 1 });
+    });
+    expect(current().selection?.to).toEqual({ col: 26, line: 1 });
+    // The marker the view reports is the base of the next drag, so moving down
+    // over the short row must not pull it onto that row's last character.
+    await act(async () => {
+      current().moveActiveMarkerTo({ col: 26, line: 2 });
+    });
+    expect(current().selection?.to).toEqual({ col: 26, line: 2 });
+    await act(async () => {
+      current().moveActiveMarkerTo({ col: 26, line: 1 });
+    });
+    expect(current().selection?.to).toEqual({ col: 26, line: 1 });
+  });
+
+  it('copies the text without the empty space the selection runs through', async () => {
+    const { current, onCopyText } = await renderSelectionHook(
+      snapshotOf([rowOf('short'), rowOf('a much longer line of text')])
+    );
+    await act(async () => {
+      current().startAtPosition({ col: 2, line: 0 });
+    });
+    await act(async () => {
+      current().switchActiveMarker();
+    });
+    await act(async () => {
+      current().moveActiveMarkerTo({ col: 2, line: 0 });
+    });
+    await act(async () => {
+      current().switchActiveMarker();
+    });
+    // Column 60 lies far past the 27 cells of the second row.
+    await act(async () => {
+      current().moveActiveMarkerTo({ col: 60, line: 1 });
+    });
+    expect(current().selection).toEqual({
+      activeMarker: 'to',
+      from: { col: 2, line: 0 },
+      to: { col: 60, line: 1 },
+    });
+    expect(current().isAcceptable).toBe(true);
+    await act(async () => {
+      current().accept();
+    });
+    expect(onCopyText).toHaveBeenCalledWith('ort\na much longer line of text');
+  });
+
+  it('refuses to copy a selection that lies only in empty space', async () => {
+    const { current, onCopyText } = await renderSelectionHook(snapshotOf([rowOf('hi')]));
+    await act(async () => {
+      current().startAtPosition({ col: 0, line: 0 });
+    });
+    await act(async () => {
+      current().moveActiveMarkerTo({ col: 6, line: 0 });
+    });
+    await act(async () => {
+      current().switchActiveMarker();
+    });
+    await act(async () => {
+      current().moveActiveMarkerTo({ col: 7, line: 0 });
+    });
+    expect(current().selection).toEqual({
+      activeMarker: 'to',
+      from: { col: 6, line: 0 },
+      to: { col: 7, line: 0 },
+    });
+    expect(current().isAcceptable).toBe(false);
+    await act(async () => {
+      current().accept();
+    });
+    expect(onCopyText).not.toHaveBeenCalled();
+    expect(current().selection).not.toBeNull();
+  });
+
+  it('clamps the markers to a grid that narrows below their column', async () => {
+    const rows = [rowOf('abcdef')];
+    const { current, onCopyText, rerender } = await renderSelectionHook(snapshotOf(rows));
+    await act(async () => {
+      current().startAtPosition({ col: 0, line: 0 });
+    });
+    expect(current().selection?.to).toEqual({ col: 5, line: 0 });
+    await act(async () => {
+      rerender({ ...snapshotOf(rows), columnCount: 4 });
+    });
+    expect(current().selection?.to).toEqual({ col: 3, line: 0 });
+    await act(async () => {
+      current().accept();
+    });
+    expect(onCopyText).toHaveBeenCalledWith('abcd');
   });
 
   it('ignores marker moves while idle', async () => {

@@ -36,6 +36,15 @@ describe('serializeTerminal', () => {
       { text: '!', bold: false, italic: false, underline: false, inverse: false },
     ]);
     expect(snapshot.cursor).toEqual({ x: 10, y: 1 });
+    expect(snapshot.columnCount).toBe(80);
+  });
+
+  it('reports the grid width after a resize', async () => {
+    const terminal = await createWrittenTerminal('abc', { cols: 80, rows: 4 });
+    terminal.resize(120, 6);
+    const snapshot = serializeTerminal(terminal);
+    expect(snapshot.columnCount).toBe(120);
+    expect(snapshot.viewportRowCount).toBe(6);
   });
 
   it('reports a forced cursor position from CUP', async () => {
@@ -225,6 +234,7 @@ describe('serializeTerminal', () => {
     expect(snapshot.cursor.y).toBe(0);
     expect(snapshot.isAlternateBuffer).toBe(true);
     expect(snapshot.viewportRowCount).toBe(2);
+    expect(snapshot.columnCount).toBe(80);
   });
 
   it('marks the normal buffer snapshots as not alternate', async () => {

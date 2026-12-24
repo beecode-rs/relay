@@ -18,6 +18,10 @@ export type StyledSegment = {
 export type StyledRow = { segments: StyledSegment[] };
 
 export type TerminalSnapshot = {
+  // Columns of the grid the rows were laid out on. A row keeps cells only up
+  // to its last printed or styled one, so this, not the row, is where the
+  // empty space to the right of a short line ends.
+  columnCount: number;
   rows: StyledRow[];
   cursor: { x: number; y: number };
   firstLine: number;
@@ -180,6 +184,7 @@ const serializeViewportSnapshot = (terminal: Terminal): TerminalSnapshot => {
   const buffer = terminal.buffer.active;
   const rows = serializeRowRange(buffer, terminal.cols, buffer.baseY, buffer.baseY + terminal.rows);
   return {
+    columnCount: terminal.cols,
     rows,
     cursor: { x: buffer.cursorX, y: buffer.cursorY },
     firstLine: 0,
@@ -244,6 +249,7 @@ export const serializeTerminal = (terminal: Terminal, cache?: ScrollbackCache): 
   updateScrollbackCache(activeCache, terminal);
   const viewportRows = serializeRowRange(buffer, terminal.cols, buffer.baseY, buffer.baseY + terminal.rows);
   return {
+    columnCount: terminal.cols,
     rows: [...activeCache.scrollbackRows, ...viewportRows],
     cursor: { x: buffer.cursorX, y: activeCache.scrollbackRows.length + buffer.cursorY },
     firstLine: activeCache.firstLine,

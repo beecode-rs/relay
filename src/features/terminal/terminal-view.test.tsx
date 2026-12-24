@@ -4,6 +4,7 @@ import { ScrollView, StyleSheet } from 'react-native';
 import { constant } from '@/constants/constant';
 import type { TerminalSelectionPosition, TerminalSelectionState } from '@/features/terminal/terminal-selection';
 import { TerminalView } from '@/features/terminal/terminal-view';
+import type { TerminalViewProps } from '@/features/terminal/terminal-view';
 import { terminalViewUtil } from '@/features/terminal/terminal-view-util';
 import type { StyledSegment, TerminalSnapshot } from '@/services/terminal/terminal-serializer';
 
@@ -20,6 +21,7 @@ const segment = (overrides: Partial<StyledSegment>): StyledSegment => {
 
 const buildSnapshot = (cursor: { x: number; y: number }, isAlternateBuffer = false): TerminalSnapshot => {
   return {
+    columnCount: 80,
     rows: [
       {
         segments: [
@@ -44,6 +46,7 @@ const buildSnapshot = (cursor: { x: number; y: number }, isAlternateBuffer = fal
 
 const buildScrollbackSnapshot = (): TerminalSnapshot => {
   return {
+    columnCount: 80,
     rows: [
       { segments: [segment({ text: 'old-a' })] },
       { segments: [segment({ text: 'old-b' })] },
@@ -59,6 +62,7 @@ const buildScrollbackSnapshot = (): TerminalSnapshot => {
 
 const buildTallSnapshot = (rowCount: number): TerminalSnapshot => {
   return {
+    columnCount: 80,
     rows: Array.from({ length: rowCount }, (_unused, index) => {
       return { segments: [segment({ text: `row-${index}` })] };
     }),
@@ -69,7 +73,7 @@ const buildTallSnapshot = (rowCount: number): TerminalSnapshot => {
   };
 };
 
-type JsonNode = { type?: string; children?: unknown[] };
+type JsonNode = { children?: unknown[]; props?: { style?: { backgroundColor?: unknown } }; type?: string };
 
 type RemoteSurface = { props: Record<string, unknown> };
 
@@ -174,6 +178,26 @@ const countTextNodes = (node: unknown): number => {
   const candidate = node as JsonNode;
   const selfCount = candidate.type === 'Text' ? 1 : 0;
   return selfCount + countTextNodes(candidate.children);
+};
+
+// The rendered pieces made of blanks only, in tree order: the padding a
+// selection lays past a row's text. Whitespace text cannot be found by a text
+// query, which normalizes it away.
+const blankPiecesOf = (node: unknown): { backgroundColor: unknown; columnCount: number }[] => {
+  if (Array.isArray(node)) {
+    return node.flatMap((child) => {
+      return blankPiecesOf(child);
+    });
+  }
+  if (node === null || typeof node !== 'object') {
+    return [];
+  }
+  const candidate = node as JsonNode;
+  const onlyChild = candidate.children?.length === 1 ? candidate.children[0] : undefined;
+  if (candidate.type === 'Text' && typeof onlyChild === 'string' && /^\u00A0+$/.test(onlyChild)) {
+    return [{ backgroundColor: candidate.props?.style?.backgroundColor, columnCount: onlyChild.length }];
+  }
+  return blankPiecesOf(candidate.children);
 };
 
 describe('TerminalView', () => {
@@ -461,9 +485,9 @@ describe('rowsScrolledBy', () => {
   });
 });
 
-describe('wheelCellFromPoint', () => {
-  const cellFromPoint = (params: { xPx: number; yPx: number }) => {
-    return terminalViewUtil.wheelCellFromPoint({
+describe('cellFromPoint', () => {
+  const cellOfSurfacePoint = (params: { xPx: number; yPx: number }) => {
+    return terminalViewUtil.cellFromPoint({
       charWidthPx: 10,
       lineHeight: 18,
       viewportHeightPx: 18 * 12,
@@ -474,18 +498,18 @@ describe('wheelCellFromPoint', () => {
   };
 
   it('maps a surface point to its zero-based grid cell', () => {
-    expect(cellFromPoint({ xPx: 275, yPx: 94 })).toEqual({ x: 27, y: 5 });
-    expect(cellFromPoint({ xPx: 0, yPx: 0 })).toEqual({ x: 0, y: 0 });
+    expect(cellOfSurfacePoint({ xPx: 275, yPx: 94 })).toEqual({ x: 27, y: 5 });
+    expect(cellOfSurfacePoint({ xPx: 0, yPx: 0 })).toEqual({ x: 0, y: 0 });
   });
 
   it('clamps the cell inside the laid-out grid', () => {
-    expect(cellFromPoint({ xPx: 10 * 40, yPx: 18 * 12 })).toEqual({ x: 39, y: 11 });
-    expect(cellFromPoint({ xPx: -30, yPx: -30 })).toEqual({ x: 0, y: 0 });
+    expect(cellOfSurfacePoint({ xPx: 10 * 40, yPx: 18 * 12 })).toEqual({ x: 39, y: 11 });
+    expect(cellOfSurfacePoint({ xPx: -30, yPx: -30 })).toEqual({ x: 0, y: 0 });
   });
 
   it('falls back to the top-left cell without usable metrics', () => {
     expect(
-      terminalViewUtil.wheelCellFromPoint({
+      terminalViewUtil.cellFromPoint({
         charWidthPx: 0,
         lineHeight: 18,
         viewportHeightPx: 216,
@@ -770,6 +794,25 @@ describe('TerminalView selection rendering', () => {
     expect(screen.getByText('!').props.style.backgroundColor).toBe(constant.terminal.selection.fromActiveBg);
     expect(screen.getByText('plain').props.style.backgroundColor).toBe(constant.terminal.selection.bg);
     expect(screen.getByText(' ').props.style.backgroundColor).toBe(constant.terminal.selection.toBg);
+  });
+
+  it('shows a marker in the empty space past a short row, at its own column', async () => {
+    const view = await render(
+      <TerminalView
+        isCursorVisible={false}
+        selection={selectionState(position(1, 6), position(1, 20))}
+        snapshot={buildSnapshot({ x: 0, y: 0 })}
+        {...FONT}
+      />
+    );
+    // Row 1 is 'plain u', seven cells wide: the from marker sits on its 'u',
+    // and the selection runs on through 13 empty cells to the to marker. Row
+    // 0, outside the selection, gains no padding.
+    expect(screen.getByText('u').props.style.backgroundColor).toBe(constant.terminal.selection.fromActiveBg);
+    expect(blankPiecesOf(view.toJSON())).toEqual([
+      { backgroundColor: constant.terminal.selection.bg, columnCount: 13 },
+      { backgroundColor: constant.terminal.selection.toBg, columnCount: 1 },
+    ]);
   });
 });
 
@@ -1097,6 +1140,161 @@ describe('TerminalView selection gestures', () => {
     const downward = await renderClaimDriver();
     expect(downward.moveBy(constant.terminal.gesture.longPressSlopPx - 1)).toBe(false);
     expect(downward.moveBy(1)).toBe(true);
+  });
+});
+
+describe('TerminalView tap', () => {
+  const layoutRemoteSurface = () => {
+    const surface = screen.getByTestId('terminal-scroll-remote');
+    surface.props.onLayout({
+      nativeEvent: { layout: { height: 18 * 12, width: 10 * 40, x: 0, y: 0 } },
+    });
+
+    return surface;
+  };
+
+  const renderRemoteSurface = async (props: Partial<TerminalViewProps> = {}) => {
+    await render(
+      <TerminalView
+        charWidthPx={10}
+        isCursorVisible={false}
+        onScrollRows={jest.fn()}
+        snapshot={buildSnapshot({ x: 0, y: 1 }, true)}
+        {...FONT}
+        {...props}
+      />
+    );
+
+    return layoutRemoteSurface();
+  };
+
+  // What the responder system hands a PanResponder on grant: the touch
+  // history its gesture state is folded from.
+  const responderGrantAt = (x: number, y: number) => {
+    return {
+      touchHistory: {
+        indexOfSingleActiveTouch: 0,
+        mostRecentTimeStamp: 100,
+        numberActiveTouches: 1,
+        touchBank: [
+          {
+            currentPageX: x,
+            currentPageY: y,
+            previousPageX: x,
+            previousPageY: y,
+            touchActive: true,
+          },
+        ],
+      },
+    };
+  };
+
+  const touchOverlay = async (eventName: string, event: unknown = {}) => {
+    await fireEvent(screen.getByTestId('terminal-selection-overlay'), eventName, event);
+  };
+
+  it('reports a tap on the remote surface at the cell under the finger', async () => {
+    const onTap = jest.fn();
+    await renderRemoteSurface({ onTap });
+
+    await touchOverlay('touchStart', touchStartEvent(275, 20));
+    await touchOverlay('touchEnd');
+
+    expect(onTap).toHaveBeenCalledTimes(1);
+    expect(onTap).toHaveBeenCalledWith({ x: 27, xPx: 275, y: 1, yPx: 20 });
+  });
+
+  it('reports the cell the tap started on despite sub-slop jitter', async () => {
+    const onTap = jest.fn();
+    await renderRemoteSurface({ onTap });
+
+    await touchOverlay('touchStart', touchStartEvent(275, 20));
+    await touchOverlay('touchMove', touchMoveEvent(281, 25));
+    await touchOverlay('touchEnd');
+
+    expect(onTap).toHaveBeenCalledWith({ x: 27, xPx: 275, y: 1, yPx: 20 });
+  });
+
+  it('does not report a tap once the finger strays past the slop distance', async () => {
+    const onTap = jest.fn();
+    await renderRemoteSurface({ onTap });
+
+    await touchOverlay('touchStart', touchStartEvent(275, 20));
+    await touchOverlay('touchMove', touchMoveEvent(290, 20));
+    await touchOverlay('touchEnd');
+
+    expect(onTap).not.toHaveBeenCalled();
+  });
+
+  it('does not report a scroll drag as a tap', async () => {
+    const onTap = jest.fn();
+    const surface = await renderRemoteSurface({ onTap });
+
+    await touchOverlay('touchStart', touchStartEvent(275, 20));
+    surface.props.onResponderGrant(responderGrantAt(275, 20));
+    panMoveDriver(surface, { x: 275, y: 20 }).dragBy(-FONT.lineHeight, 1);
+    await touchOverlay('touchEnd');
+
+    expect(onTap).not.toHaveBeenCalled();
+  });
+
+  it('does not report a long-press as a tap', async () => {
+    jest.useFakeTimers();
+    try {
+      const onTap = jest.fn();
+      const onSelectionLongPress = jest.fn();
+      await renderRemoteSurface({ onSelectionLongPress, onTap });
+
+      await touchOverlay('touchStart', touchStartEvent(275, 20));
+      await act(async () => {
+        jest.advanceTimersByTime(constant.terminal.gesture.longPressMs);
+      });
+      await touchOverlay('touchEnd');
+
+      expect(onSelectionLongPress).toHaveBeenCalledWith(position(1, 27));
+      expect(onTap).not.toHaveBeenCalled();
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it('does not report a cancelled touch as a tap', async () => {
+    const onTap = jest.fn();
+    await renderRemoteSurface({ onTap });
+
+    await touchOverlay('touchStart', touchStartEvent(275, 20));
+    await touchOverlay('touchCancel');
+
+    expect(onTap).not.toHaveBeenCalled();
+  });
+
+  it('does not report a multi-touch as a tap', async () => {
+    const onTap = jest.fn();
+    await renderRemoteSurface({ onTap });
+
+    await touchOverlay('touchStart', touchStartEvent(275, 20, 2));
+    await touchOverlay('touchEnd');
+
+    expect(onTap).not.toHaveBeenCalled();
+  });
+
+  it('does not report a tap on the local scroll surface', async () => {
+    const onTap = jest.fn();
+    await render(
+      <TerminalView
+        charWidthPx={10}
+        isCursorVisible={false}
+        onScrollRows={jest.fn()}
+        onTap={onTap}
+        snapshot={buildSnapshot({ x: 0, y: 1 })}
+        {...FONT}
+      />
+    );
+
+    await touchOverlay('touchStart', touchStartEvent(275, 20));
+    await touchOverlay('touchEnd');
+
+    expect(onTap).not.toHaveBeenCalled();
   });
 });
 
@@ -1717,6 +1915,34 @@ describe('splitRowForSelection', () => {
       { backgroundColor: constant.terminal.selection.toBg, text: 'c' },
     ]);
   });
+
+  it('pads blanks up to a marker that sits past the row text', () => {
+    const pieces = terminalViewUtil.splitRowForSelection({
+      segments: [segment({ text: 'plain u' })],
+      selection: { ...rowSelection(6, 12), activeMarker: 'to' },
+    });
+    expect(pieces.map((piece) => {
+      return { backgroundColor: piece.backgroundColor, text: piece.segment.text };
+    })).toEqual([
+      { backgroundColor: null, text: 'plain ' },
+      { backgroundColor: constant.terminal.selection.fromBg, text: 'u' },
+      { backgroundColor: constant.terminal.selection.bg, text: '     ' },
+      { backgroundColor: constant.terminal.selection.toActiveBg, text: ' ' },
+    ]);
+  });
+
+  it('pads an empty row up to the marker on it', () => {
+    const pieces = terminalViewUtil.splitRowForSelection({
+      segments: [],
+      selection: { activeMarker: 'from', endColumn: 3, fromMarkerColumn: null, startColumn: 0, toMarkerColumn: 3 },
+    });
+    expect(pieces.map((piece) => {
+      return { backgroundColor: piece.backgroundColor, text: piece.segment.text };
+    })).toEqual([
+      { backgroundColor: constant.terminal.selection.bg, text: '   ' },
+      { backgroundColor: constant.terminal.selection.toBg, text: ' ' },
+    ]);
+  });
 });
 
 describe('edgeDirectionOf', () => {
@@ -1768,6 +1994,7 @@ describe('TerminalView row chunks', () => {
   }): TerminalSnapshot => {
     const { cursorLine, cursorX = 0, rows } = params;
     return {
+      columnCount: 80,
       cursor: { x: cursorX, y: cursorLine - FIRST_LINE },
       firstLine: FIRST_LINE,
       isAlternateBuffer: false,

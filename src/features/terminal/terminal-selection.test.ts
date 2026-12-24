@@ -27,6 +27,7 @@ const rowOf = (...texts: string[]): StyledRow => {
 
 const snapshotOf = (rows: StyledRow[], firstLine = 0): TerminalSnapshot => {
   return {
+    columnCount: 80,
     cursor: { x: 0, y: 0 },
     firstLine,
     isAlternateBuffer: false,
@@ -223,15 +224,21 @@ describe('clampSelection', () => {
     expect(clamped).toEqual({ activeMarker: 'from', from: position(5, 1), to: position(6, 2) });
   });
 
-  it('clamps columns to the row text length', () => {
+  it('clamps columns to the grid, not to the row text', () => {
     const state = selectionOf(position(0, 99), position(1, 99));
     const clamped = clampSelection(state, snapshotOf([rowOf('hi'), rowOf('there')]));
-    expect(clamped).toEqual({ activeMarker: 'from', from: position(0, 2), to: position(1, 5) });
+    expect(clamped).toEqual({ activeMarker: 'from', from: position(0, 79), to: position(1, 79) });
+  });
+
+  it('keeps a column that sits past the row text', () => {
+    const state = selectionOf(position(0, 30), position(1, 30));
+    expect(clampSelection(state, snapshotOf([rowOf('hi'), rowOf('there')]))).toBe(state);
   });
 
   it('collapses onto firstLine for an empty buffer', () => {
     const state = selectionOf(position(0, 3), position(9, 1));
-    expect(clampSelection(state, snapshotOf([], 12))).toEqual({
+    const emptySnapshot = { ...snapshotOf([], 12), columnCount: 0 };
+    expect(clampSelection(state, emptySnapshot)).toEqual({
       activeMarker: 'from',
       from: position(12, 0),
       to: position(12, 0),
@@ -265,23 +272,39 @@ describe('extractSelectedText', () => {
     const snapshot = snapshotOf([rowOf('hi')]);
     expect(extractSelectedText(snapshot, selectionOf(position(0, 5), position(0, 8)))).toBe('');
   });
+
+  it('copies a row to its text end when the end marker sits past it', () => {
+    const snapshot = snapshotOf([rowOf('short'), rowOf('a much longer line')]);
+    expect(extractSelectedText(snapshot, selectionOf(position(0, 2), position(1, 40)))).toBe(
+      'ort\na much longer line'
+    );
+  });
+
+  it('copies nothing of a row whose start marker sits past its text', () => {
+    const snapshot = snapshotOf([rowOf('short'), rowOf('a much longer line')]);
+    expect(extractSelectedText(snapshot, selectionOf(position(0, 30), position(1, 2)))).toBe('\na m');
+  });
 });
 
 describe('rowSelectionOf', () => {
+  const grid = (rowLength: number, columnCount = 80) => {
+    return { columnCount, rowLength };
+  };
+
   it('returns null outside the selected lines', () => {
     const state = selectionOf(position(1, 0), position(2, 3));
-    expect(rowSelectionOf(state, 0, 5)).toBeNull();
-    expect(rowSelectionOf(state, 3, 5)).toBeNull();
+    expect(rowSelectionOf(state, 0, grid(5))).toBeNull();
+    expect(rowSelectionOf(state, 3, grid(5))).toBeNull();
   });
 
   it('returns null for an empty row', () => {
     const state = selectionOf(position(0, 0), position(2, 1));
-    expect(rowSelectionOf(state, 1, 0)).toBeNull();
+    expect(rowSelectionOf(state, 1, grid(0))).toBeNull();
   });
 
   it('describes a single-line selection with both markers', () => {
     const state = selectionOf(position(1, 2), position(1, 5), 'to');
-    expect(rowSelectionOf(state, 1, 10)).toEqual({
+    expect(rowSelectionOf(state, 1, grid(10))).toEqual({
       activeMarker: 'to',
       endColumn: 5,
       fromMarkerColumn: 2,
@@ -292,14 +315,14 @@ describe('rowSelectionOf', () => {
 
   it('covers the first row to its end and the last row from its start', () => {
     const state = selectionOf(position(0, 4), position(2, 1));
-    expect(rowSelectionOf(state, 0, 6)).toMatchObject({ endColumn: 5, startColumn: 4 });
-    expect(rowSelectionOf(state, 1, 3)).toMatchObject({ endColumn: 2, startColumn: 0 });
-    expect(rowSelectionOf(state, 2, 8)).toMatchObject({ endColumn: 1, startColumn: 0 });
+    expect(rowSelectionOf(state, 0, grid(6))).toMatchObject({ endColumn: 5, startColumn: 4 });
+    expect(rowSelectionOf(state, 1, grid(3))).toMatchObject({ endColumn: 2, startColumn: 0 });
+    expect(rowSelectionOf(state, 2, grid(8))).toMatchObject({ endColumn: 1, startColumn: 0 });
   });
 
-  it('clamps marker columns into the row length', () => {
+  it('clamps marker columns into the grid', () => {
     const state = selectionOf(position(0, 99), position(0, 99));
-    expect(rowSelectionOf(state, 0, 4)).toEqual({
+    expect(rowSelectionOf(state, 0, grid(4, 4))).toEqual({
       activeMarker: 'from',
       endColumn: 3,
       fromMarkerColumn: 3,
@@ -308,9 +331,42 @@ describe('rowSelectionOf', () => {
     });
   });
 
+  it('keeps an end marker past the row text on its own column', () => {
+    const state = selectionOf(position(0, 2), position(1, 30), 'to');
+    expect(rowSelectionOf(state, 1, grid(5))).toEqual({
+      activeMarker: 'to',
+      endColumn: 30,
+      fromMarkerColumn: null,
+      startColumn: 0,
+      toMarkerColumn: 30,
+    });
+  });
+
+  it('keeps a start marker past the row text, alone since no text follows it', () => {
+    const state = selectionOf(position(0, 30), position(1, 2));
+    expect(rowSelectionOf(state, 0, grid(5))).toEqual({
+      activeMarker: 'from',
+      endColumn: 4,
+      fromMarkerColumn: 30,
+      startColumn: 30,
+      toMarkerColumn: null,
+    });
+  });
+
+  it('describes a marker on an empty row it sits on', () => {
+    const state = selectionOf(position(0, 0), position(1, 6));
+    expect(rowSelectionOf(state, 1, grid(0))).toEqual({
+      activeMarker: 'from',
+      endColumn: 6,
+      fromMarkerColumn: null,
+      startColumn: 0,
+      toMarkerColumn: 6,
+    });
+  });
+
   it('marks markers only on their own rows', () => {
     const state = selectionOf(position(0, 1), position(2, 1));
-    expect(rowSelectionOf(state, 1, 4)).toEqual({
+    expect(rowSelectionOf(state, 1, grid(4))).toEqual({
       activeMarker: 'from',
       endColumn: 3,
       fromMarkerColumn: null,

@@ -159,14 +159,14 @@ export const terminalViewUtil = {
     return -magnitude;
   },
 
-  // A synthesized wheel event must carry the cell under the finger: TUIs that
-  // enable mouse tracking (opencode, tmux with mouse on) hit-test the event
-  // coordinates and only scroll the component under them, so a wheel event
-  // addressed to the cursor's cell lands on the input box and scrolls nothing.
-  // Cells are 0-based, matching keySequences.scrollSequence; grid limits
+  // The zero-based cell under a point of the remote surface. A synthesized
+  // mouse event (a wheel tick, a click) must carry it: TUIs that enable mouse
+  // tracking (opencode, tmux with mouse on) hit-test the event coordinates and
+  // route the event to the component under them, so one addressed to the
+  // cursor's cell lands on the input box and does nothing there. Grid limits
   // mirror charMetrics.gridSizeFromProbe's floor so the clamped cell never
   // exceeds the grid the remote actually laid out.
-  wheelCellFromPoint(params: {
+  cellFromPoint(params: {
     charWidthPx: number;
     lineHeight: number;
     viewportHeightPx: number;
@@ -221,8 +221,24 @@ export const terminalViewUtil = {
   }): TerminalRowPiece[] {
     const { selection, segments } = params;
     const columnEnds = this._columnEndsOf(segments);
+    const rowEndColumn = columnEnds[columnEnds.length - 1] ?? 0;
+    const furthestColumn = Math.max(
+      selection.startColumn,
+      selection.endColumn,
+      selection.fromMarkerColumn ?? -1,
+      selection.toMarkerColumn ?? -1
+    );
+    // A marker, and the selection running up to it, may sit in the empty
+    // space past the row's text. The row is padded with blanks up to there so
+    // those cells exist to be colored; the padding is display only.
+    const gapColumnCount = Math.max(0, furthestColumn + 1 - rowEndColumn);
+    const paddedSegments =
+      gapColumnCount === 0 ? segments : [...segments, ...this._blankSegments({ columnCount: gapColumnCount })];
+    if (gapColumnCount > 0) {
+      columnEnds.push(rowEndColumn + gapColumnCount);
+    }
 
-    return segments.flatMap((segment, segmentIndex) => {
+    return paddedSegments.flatMap((segment, segmentIndex) => {
       const columnStart = columnEnds[segmentIndex] - terminalUnicodeWidthUtil.widthOf(segment.text);
 
       return this._selectionPiecesOf({ columnStart, selection, segment });

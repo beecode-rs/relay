@@ -276,6 +276,7 @@ describe('TerminalSession lifecycle', () => {
   it('returns an empty snapshot before the first start', () => {
     const { session } = createHarness();
     expect(session.snapshot()).toEqual({
+      columnCount: 0,
       rows: [],
       cursor: { x: 0, y: 0 },
       firstLine: 0,
@@ -1017,6 +1018,59 @@ describe('TerminalSession.scrollRows', () => {
     await session.start(profile);
     bridge.written.length = 0;
     session.scrollRows({ rows: 0 });
+    expect(bridge.written).toEqual([]);
+  });
+});
+
+describe('TerminalSession.clickCell', () => {
+  const position = { x: 27, xPx: 275, y: 5, yPx: 94 };
+
+  it('sends a left click at the tapped cell to a mouse-tracking host', async () => {
+    const { bridge, session } = createHarness();
+    await session.start(profile);
+    bridge.emitData('\x1b[?1002h\x1b[?1006h');
+    await waitForEmulatorWrites();
+    bridge.written.length = 0;
+
+    expect(session.clickCell(position)).toBe(true);
+    expect(bridge.written).toEqual(['\x1b[<0;28;6M\x1b[<0;28;6m']);
+  });
+
+  it('writes nothing to a host that does not track the mouse', async () => {
+    const { bridge, session } = createHarness();
+    await session.start(profile);
+    bridge.written.length = 0;
+
+    expect(session.clickCell(position)).toBe(false);
+    expect(bridge.written).toEqual([]);
+  });
+
+  it('writes nothing once the host stopped tracking the mouse', async () => {
+    const { bridge, session } = createHarness();
+    await session.start(profile);
+    bridge.emitData('\x1b[?1002h\x1b[?1006h\x1b[?1002l\x1b[?1006l');
+    await waitForEmulatorWrites();
+    bridge.written.length = 0;
+
+    expect(session.clickCell(position)).toBe(false);
+    expect(bridge.written).toEqual([]);
+  });
+
+  it('uses the single-byte encoding for a host that tracks the mouse without SGR', async () => {
+    const { bridge, session } = createHarness();
+    await session.start(profile);
+    bridge.emitData('\x1b[?1000h');
+    await waitForEmulatorWrites();
+    bridge.written.length = 0;
+
+    expect(session.clickCell(position)).toBe(true);
+    expect(bridge.written).toEqual(['\x1b[M <&\x1b[M#<&']);
+  });
+
+  it('writes nothing before the session started', () => {
+    const { bridge, session } = createHarness();
+
+    expect(session.clickCell(position)).toBe(false);
     expect(bridge.written).toEqual([]);
   });
 });

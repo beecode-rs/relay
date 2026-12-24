@@ -82,6 +82,29 @@ const ASCII_LETTER_PATTERN = /^[a-z]$/i;
 // The parameter section of a CSI key: digits at most, so a sequence that
 // carries anything else is left alone.
 const CSI_PARAMETER_PATTERN = /^\d*$/;
+// The default mouse encoding carries the button and the one-based cell as
+// single bytes offset by this much, so each one stays printable.
+const MOUSE_BYTE_OFFSET = 32;
+const MOUSE_BUTTON_LEFT = 0;
+// A release has no button code of its own in the default encoding: it goes out
+// as the code for "no button".
+const MOUSE_BUTTON_NONE = 3;
+const MAX_MOUSE_BYTE = 255;
+
+// Where a mouse event landed on the terminal: the zero-based cell, and the
+// same spot in dp from the surface's top-left corner for the hosts that asked
+// for pixel reports.
+export type TerminalMousePosition = {
+  x: number;
+  xPx: number;
+  y: number;
+  yPx: number;
+};
+
+// The encoding of the mouse reports a host asked for: SGR cells (DECSET 1006),
+// SGR pixels (DECSET 1016), or the default single-byte encoding without
+// either.
+export type TerminalMouseEncoding = 'default' | 'sgr' | 'sgrPixels';
 
 const shiftedCharacterOf = (character: string): string => {
   if (ASCII_LETTER_PATTERN.test(character)) {
@@ -121,6 +144,35 @@ const keyParametersOf = (sequence: string): string | null => {
     return null;
   }
   return ownParameters === '' ? DEFAULT_CSI_PARAMETER : ownParameters;
+};
+
+type MouseClickReports = { column: number; isReleaseReported: boolean; row: number };
+
+// SGR reports name the button and the position in parameters, so a release
+// keeps the button of its press and swaps only the final byte.
+const sgrClick = (params: MouseClickReports): string => {
+  const press = `\x1b[<${MOUSE_BUTTON_LEFT};${params.column};${params.row}M`;
+  if (!params.isReleaseReported) {
+    return press;
+  }
+
+  return `${press}\x1b[<${MOUSE_BUTTON_LEFT};${params.column};${params.row}m`;
+};
+
+// A byte tops out at 255, so a cell the offset cannot reach is not reported at
+// all.
+const byteEncodedClick = (params: MouseClickReports): string => {
+  const column = String.fromCharCode(MOUSE_BYTE_OFFSET + params.column);
+  const row = String.fromCharCode(MOUSE_BYTE_OFFSET + params.row);
+  if (column.charCodeAt(0) > MAX_MOUSE_BYTE || row.charCodeAt(0) > MAX_MOUSE_BYTE) {
+    return '';
+  }
+  const press = `\x1b[M${String.fromCharCode(MOUSE_BYTE_OFFSET + MOUSE_BUTTON_LEFT)}${column}${row}`;
+  if (!params.isReleaseReported) {
+    return press;
+  }
+
+  return `${press}\x1b[M${String.fromCharCode(MOUSE_BYTE_OFFSET + MOUSE_BUTTON_NONE)}${column}${row}`;
 };
 
 const CURSOR_KEY_SEQUENCES: Record<string, { normal: string; application: string }> = {
@@ -166,6 +218,25 @@ export const keySequences = {
     const key = params.rows > 0 ? 'down' : 'up';
     const arrow = this.sequenceFor({ key, isApplicationCursorMode: params.isApplicationCursorKeys });
     return arrow.repeat(rowEvents);
+  },
+
+  // A left click on a cell: the press, then the release, which X10 tracking
+  // (DECSET 9) leaves out. The pair goes out as one write, so the host reads a
+  // click however slow the tap was.
+  clickSequence(
+    params: TerminalMousePosition & { encoding: TerminalMouseEncoding; isReleaseReported: boolean }
+  ): string {
+    const { encoding, isReleaseReported, x, xPx, y, yPx } = params;
+    switch (encoding) {
+      case 'sgr':
+        return sgrClick({ column: x + 1, isReleaseReported, row: y + 1 });
+      case 'sgrPixels':
+        return sgrClick({ column: Math.round(xPx), isReleaseReported, row: Math.round(yPx) });
+      case 'default':
+        return byteEncodedClick({ column: x + 1, isReleaseReported, row: y + 1 });
+      default:
+        throw new Error(`unknown mouse encoding: ${String(encoding)}`);
+    }
   },
 
   ctrlChar(char: string): string {

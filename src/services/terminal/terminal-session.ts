@@ -2,6 +2,7 @@ import { constant } from '@/constants/constant';
 import { shellHistoryUtil } from '@/services/ssh/shell-history-util';
 import { CursorModeTracker } from '@/services/terminal/cursor-mode-tracker';
 import { keySequences } from '@/services/terminal/key-sequences';
+import type { TerminalMousePosition } from '@/services/terminal/key-sequences';
 import { remoteBrowseUtil } from '@/services/terminal/remote-browse';
 import { sshTerminalPort } from '@/services/terminal/ssh-terminal-port';
 import type { SshTerminalPort } from '@/services/terminal/ssh-terminal-port';
@@ -192,6 +193,23 @@ export class TerminalSession {
         return;
       }
     }
+  }
+
+  // A tap on a mouse-tracking host is a left click on the tapped cell. Returns
+  // whether one went out: a host that tracks no mouse would read the report as
+  // keystrokes.
+  clickCell(position: TerminalMousePosition): boolean {
+    const emulator = this.emulator;
+    if (emulator === null || emulator.mouseTracking === null) {
+      return false;
+    }
+    const sequence = keySequences.clickSequence({ ...emulator.mouseTracking, ...position });
+    if (sequence === '') {
+      return false;
+    }
+    this.write(sequence);
+
+    return true;
   }
 
   // The live screen only holds tmux's repaint of one window, so selections
@@ -641,7 +659,7 @@ export class TerminalSession {
 
   snapshot(): TerminalSnapshot {
     if (this.emulator === null) {
-      return { rows: [], cursor: { x: 0, y: 0 }, firstLine: 0, isAlternateBuffer: false, viewportRowCount: 0 };
+      return { columnCount: 0, rows: [], cursor: { x: 0, y: 0 }, firstLine: 0, isAlternateBuffer: false, viewportRowCount: 0 };
     }
     return this.emulator.snapshotRows();
   }

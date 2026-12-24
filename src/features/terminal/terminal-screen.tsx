@@ -47,6 +47,7 @@ import { serverProfileStore } from '@/services/connection/server-profile-store';
 import { activeServerStore as defaultActiveServerStore } from '@/services/connection/active-server-store';
 import type { ActiveServerStore } from '@/services/connection/active-server-store';
 import { shellHistoryUtil } from '@/services/ssh/shell-history-util';
+import type { TerminalMousePosition } from '@/services/terminal/key-sequences';
 import { terminalSessionRegistry } from '@/services/terminal/terminal-session-registry';
 import type {
   TerminalSession,
@@ -65,6 +66,7 @@ export type TerminalScreenSession = Pick<
   TerminalSession,
   | 'acceptHostKey'
   | 'captureTmuxPane'
+  | 'clickCell'
   | 'cloneTmuxSession'
   | 'createTmuxSession'
   | 'currentState'
@@ -604,6 +606,15 @@ export function TerminalScreen({
 
   const handleScrollRows = (params: { rows: number; x?: number; y?: number }) => {
     activeSession?.scrollRows({ rows: params.rows, x: params.x, y: params.y });
+  };
+
+  // A tap goes out as a click only to a host that tracks the mouse. That click
+  // is input like a keystroke, so the status dots poll promptly for whatever
+  // it triggers.
+  const handleTap = (position: TerminalMousePosition) => {
+    if (activeSession?.clickCell(position) === true) {
+      notifyUserInput();
+    }
   };
 
   // tmux repaints one window at a time, so the live screen never holds more
@@ -1249,6 +1260,7 @@ export function TerminalScreen({
               charWidthPx={charWidthPx}
               composedText={keyboardDraft === '' ? null : keyboardDraft}
               onSurfaceLayout={handleViewportLayout}
+              onTap={handleTap}
               followRequestCount={followRequestCount}
               fontFamily={fontFamily}
               fontSize={fontSize}

@@ -76,6 +76,40 @@ describe('createTerminalEmulator', () => {
     expect(emulator.isAlternateBuffer).toBe(false);
   });
 
+  it('reports no mouse tracking until the host asks for it', () => {
+    const emulator = createTerminalEmulator({ cols: 80, rows: 24 });
+    expect(emulator.isMouseTrackingEnabled).toBe(false);
+    expect(emulator.mouseTracking).toBeNull();
+  });
+
+  it('reports SGR tracking while the host asked for it, and none after it stopped', async () => {
+    const emulator = createTerminalEmulator({ cols: 80, rows: 24 });
+    await writeAndProcess(emulator, '\x1b[?1002h\x1b[?1006h');
+    expect(emulator.isMouseTrackingEnabled).toBe(true);
+    expect(emulator.mouseTracking).toEqual({ encoding: 'sgr', isReleaseReported: true });
+    await writeAndProcess(emulator, '\x1b[?1002l\x1b[?1006l');
+    expect(emulator.isMouseTrackingEnabled).toBe(false);
+    expect(emulator.mouseTracking).toBeNull();
+  });
+
+  it('keeps the single-byte encoding for a host that tracks the mouse without SGR', async () => {
+    const emulator = createTerminalEmulator({ cols: 80, rows: 24 });
+    await writeAndProcess(emulator, '\x1b[?1000h');
+    expect(emulator.mouseTracking).toEqual({ encoding: 'default', isReleaseReported: true });
+  });
+
+  it('reports pixels for a host that asked for SGR pixel tracking', async () => {
+    const emulator = createTerminalEmulator({ cols: 80, rows: 24 });
+    await writeAndProcess(emulator, '\x1b[?1003h\x1b[?1016h');
+    expect(emulator.mouseTracking).toEqual({ encoding: 'sgrPixels', isReleaseReported: true });
+  });
+
+  it('leaves the release out for X10 tracking', async () => {
+    const emulator = createTerminalEmulator({ cols: 80, rows: 24 });
+    await writeAndProcess(emulator, '\x1b[?9h');
+    expect(emulator.mouseTracking).toEqual({ encoding: 'default', isReleaseReported: false });
+  });
+
   it('keeps scrollback beyond the viewport', async () => {
     const emulator = createTerminalEmulator({ cols: 80, rows: 2 });
     await writeAndProcess(emulator, 'one\r\ntwo\r\nthree');

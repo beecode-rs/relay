@@ -14,6 +14,7 @@ import type { TerminalPreferenceStorage } from '@/services/terminal/terminal-pre
 import { serverConnectOptions } from '@/services/connection/connect-options';
 import type { ServerLastSessionStore } from '@/services/connection/server-last-session-store';
 import type { ActiveServerStore } from '@/services/connection/active-server-store';
+import type { TerminalMousePosition } from '@/services/terminal/key-sequences';
 import type { TerminalSnapshot } from '@/services/terminal/terminal-serializer';
 import type { TmuxPaneDocument } from '@/services/terminal/tmux-pane-document';
 import type { TmuxSessionStatus } from '@/services/terminal/tmux-session-status';
@@ -70,6 +71,7 @@ jest.mock('@expo-google-fonts/jetbrains-mono', () => {
 });
 
 const SNAPSHOT: TerminalSnapshot = {
+  columnCount: 80,
   rows: [
     {
       segments: [
@@ -105,6 +107,7 @@ const CONNECT_OPTIONS: SshConnectOptions = {
 type FakeSession = TerminalScreenSession & {
   acceptedHostKeyCount: number;
   captureTmuxPaneCalls: number;
+  clickedCells: TerminalMousePosition[];
   clonedTmuxSessions: { nextSessionName: string; sessionName: string }[];
   createdTmuxSessions: { sessionName: string; startPath?: string }[];
   detachedTmuxCount: number;
@@ -113,6 +116,7 @@ type FakeSession = TerminalScreenSession & {
   emitState(state: TerminalSessionState): void;
   endedCount: number;
   focusedTmuxSessions: string[];
+  isMouseTrackingEnabled: boolean;
   killedTmuxSessions: string[];
   listRemoteDirectoriesCalls: { path: string }[];
   listTmuxSessionsCalls: number;
@@ -162,6 +166,13 @@ const createFakeSession = (
       return this.paneDocument;
     },
     paneDocument: null as TmuxPaneDocument | null,
+    clickedCells: [],
+    // The real TerminalSession.clickCell() answers whether the host tracks the mouse.
+    clickCell(position) {
+      this.clickedCells.push(position);
+
+      return this.isMouseTrackingEnabled;
+    },
     emitOutput() {
       outputListeners.forEach((listener) => {
         listener();
@@ -214,6 +225,7 @@ const createFakeSession = (
     },
     dismissedTmuxPromptCount: 0,
     isApplicationCursorKeys: false,
+    isMouseTrackingEnabled: false,
     isRemoteScrollEnabled,
     isTmuxAttached,
     isActiveFor: (options) => {
@@ -1118,6 +1130,104 @@ describe('TerminalScreen resize', () => {
       expect(screen.getByTestId('terminal-scroll-remote')).toBeTruthy();
     });
     expect(screen.queryByTestId('terminal-scroll')).toBeNull();
+  });
+});
+
+describe('TerminalScreen tap', () => {
+  const areaLayout = (height: number) => {
+    return { nativeEvent: { layout: { height, width: 359, x: 0, y: 0 } } };
+  };
+  // Eight pixels per cell: the 20 probe characters span 160 pixels.
+  const probeLayout = () => {
+    return {
+      nativeEvent: {
+        lines: [
+          {
+            ascender: 14,
+            capHeight: 10,
+            descender: 4,
+            height: 18,
+            text: 'MMMMMMMMMMMMMMMMMMMM',
+            width: 160,
+            x: 0,
+            xHeight: 7,
+            y: 0,
+          },
+        ],
+      },
+    };
+  };
+  const touchStartAt = (x: number, y: number) => {
+    const point = { pageX: x, pageY: y };
+
+    return {
+      nativeEvent: {
+        locationX: x,
+        locationY: y,
+        pageX: x,
+        pageY: y,
+        touches: [point],
+      },
+    };
+  };
+  // What the responder system hands a PanResponder on grant: the touch
+  // history its gesture state is folded from.
+  const responderGrantAt = (x: number, y: number) => {
+    return {
+      touchHistory: {
+        indexOfSingleActiveTouch: 0,
+        mostRecentTimeStamp: 100,
+        numberActiveTouches: 1,
+        touchBank: [
+          {
+            currentPageX: x,
+            currentPageY: y,
+            previousPageX: x,
+            previousPageY: y,
+            touchActive: true,
+          },
+        ],
+      },
+    };
+  };
+
+  const renderRemoteSurface = async (isMouseTrackingEnabled: boolean) => {
+    const session = createFakeSession('connected', CONNECT_OPTIONS, true);
+    session.isMouseTrackingEnabled = isMouseTrackingEnabled;
+    await renderScreen(session);
+    await waitFor(() => {
+      expect(screen.getByTestId('terminal-scroll-remote')).toBeTruthy();
+    });
+    // The remote surface is a touch responder, which fireEvent only fires on
+    // once it claims a gesture, so its layout goes straight to the handler.
+    await act(() => {
+      screen.getByTestId('terminal-scroll-remote').props.onLayout(areaLayout(631));
+    });
+    await fireEvent(screen.getByTestId('terminal-probe'), 'textLayout', probeLayout());
+
+    return session;
+  };
+
+  it('sends a tap on the remote surface as a click on the tapped cell', async () => {
+    const session = await renderRemoteSurface(true);
+    const overlay = screen.getByTestId('terminal-selection-overlay');
+
+    await fireEvent(overlay, 'touchStart', touchStartAt(165, 40));
+    await fireEvent(overlay, 'touchEnd', {});
+
+    expect(session.clickedCells).toEqual([{ x: 20, xPx: 165, y: 2, yPx: 40 }]);
+  });
+
+  it('leaves a scroll drag alone', async () => {
+    const session = await renderRemoteSurface(true);
+    const surface = screen.getByTestId('terminal-scroll-remote');
+    const overlay = screen.getByTestId('terminal-selection-overlay');
+
+    await fireEvent(overlay, 'touchStart', touchStartAt(165, 40));
+    surface.props.onResponderGrant(responderGrantAt(165, 40));
+    await fireEvent(overlay, 'touchEnd', {});
+
+    expect(session.clickedCells).toEqual([]);
   });
 });
 
@@ -2725,6 +2835,7 @@ describe('TerminalScreen selection', () => {
     };
     session.snapshot = () => {
       return {
+        columnCount: 80,
         cursor: { x: 0, y: 1 },
         firstLine: 0,
         isAlternateBuffer: false,
@@ -2736,6 +2847,7 @@ describe('TerminalScreen selection', () => {
       colOffset: 0,
       screenTopLine: 30,
       snapshot: {
+        columnCount: 80,
         cursor: { x: 0, y: -1 },
         firstLine: 0,
         isAlternateBuffer: false,

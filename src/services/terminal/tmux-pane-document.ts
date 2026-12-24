@@ -57,6 +57,9 @@ export const tmuxPaneDocumentUtil = {
       colOffset: capture.paneLeft,
       screenTopLine,
       snapshot: {
+        // The pane is the grid here, which is narrower than the screen when
+        // tmux splits it.
+        columnCount: capture.paneWidth,
         // No caret: the document is a read-only copy, not the live prompt.
         cursor: { x: 0, y: -1 },
         firstLine: 0,

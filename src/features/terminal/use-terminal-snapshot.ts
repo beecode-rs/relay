@@ -5,6 +5,7 @@ import type { TerminalSession } from '@/services/terminal/terminal-session';
 import type { TerminalSnapshot } from '@/services/terminal/terminal-serializer';
 
 export const EMPTY_SNAPSHOT: TerminalSnapshot = {
+  columnCount: 0,
   rows: [],
   cursor: { x: 0, y: 0 },
   firstLine: 0,

@@ -232,3 +232,43 @@ describe('keySequences.scrollSequence', () => {
     ).toBe('\x1bOB');
   });
 });
+
+describe('keySequences.clickSequence', () => {
+  const position = { x: 27, xPx: 275.4, y: 5, yPx: 94.6 };
+
+  it('sends the press and the release of a left click as SGR reports on the one-based cell', () => {
+    expect(keySequences.clickSequence({ ...position, encoding: 'sgr', isReleaseReported: true })).toBe(
+      '\x1b[<0;28;6M\x1b[<0;28;6m'
+    );
+  });
+
+  it('leaves the release out when the tracking mode reports presses alone', () => {
+    expect(keySequences.clickSequence({ ...position, encoding: 'sgr', isReleaseReported: false })).toBe(
+      '\x1b[<0;28;6M'
+    );
+  });
+
+  it('reports whole pixels from the corner instead of the cell for SGR pixel tracking', () => {
+    expect(keySequences.clickSequence({ ...position, encoding: 'sgrPixels', isReleaseReported: true })).toBe(
+      '\x1b[<0;275;95M\x1b[<0;275;95m'
+    );
+  });
+
+  it('falls back to the single-byte encoding, with the release as no button', () => {
+    expect(keySequences.clickSequence({ ...position, encoding: 'default', isReleaseReported: true })).toBe(
+      '\x1b[M <&\x1b[M#<&'
+    );
+    expect(keySequences.clickSequence({ ...position, encoding: 'default', isReleaseReported: false })).toBe(
+      '\x1b[M <&'
+    );
+  });
+
+  it('reports no click in the single-byte encoding for a cell a byte cannot reach', () => {
+    const edge = { x: 222, xPx: 0, y: 0, yPx: 0 };
+
+    expect(keySequences.clickSequence({ ...edge, encoding: 'default', isReleaseReported: true })).toBe(
+      '\x1b[M ÿ!\x1b[M#ÿ!'
+    );
+    expect(keySequences.clickSequence({ ...edge, x: 223, encoding: 'default', isReleaseReported: true })).toBe('');
+  });
+});

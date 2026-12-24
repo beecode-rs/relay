@@ -164,6 +164,13 @@ export const moveActiveMarker = (
   };
 };
 
+// A marker roams the full grid width, on through the empty cells past a
+// short line's text, so moving it up or down over shorter lines never loses
+// its column. Only the copy stops at the text (see extractSelectedText).
+const lastColumnOf = (snapshot: TerminalSnapshot): number => {
+  return Math.max(0, snapshot.columnCount - 1);
+};
+
 const clampPosition = (
   position: TerminalSelectionPosition,
   snapshot: TerminalSnapshot
@@ -171,9 +178,7 @@ const clampPosition = (
   const firstLine = snapshot.firstLine;
   const lastLine = snapshot.firstLine + snapshot.rows.length - 1;
   const line = Math.min(Math.max(position.line, firstLine), Math.max(firstLine, lastLine));
-  const row = snapshot.rows[line - snapshot.firstLine];
-  const rowWidth = row === undefined ? 0 : rowWidthOf(row);
-  const col = Math.min(Math.max(position.col, 0), rowWidth);
+  const col = Math.min(Math.max(position.col, 0), lastColumnOf(snapshot));
   if (line === position.line && col === position.col) {
     return position;
   }
@@ -242,7 +247,10 @@ export const extractSelectedText = (
       return text;
     }
     // Selection columns are grid cells; convert them to text indexes over
-    // whole graphemes so wide clusters are never cut in half.
+    // whole graphemes so wide clusters are never cut in half. A column past
+    // the text finds no grapheme: the row then copies nothing from a start
+    // there and everything up to an end there, so the empty space a marker
+    // was dragged through stays out of the copy.
     const graphemes = terminalUnicodeWidthUtil.toGraphemes(text);
     const graphemeAtColumn = (column: number): TerminalGrapheme | undefined => {
       return graphemes.find((grapheme) => {
@@ -258,17 +266,27 @@ export const extractSelectedText = (
   return lines.join('\n');
 };
 
+// One row's share of a selection, for the view to color. Marker columns are
+// kept as they are, also past the row's text: the view pads the row with
+// blanks up to them so a marker shows where it sits, in empty space too.
 export const rowSelectionOf = (
   state: TerminalSelectionState,
   line: number,
-  rowLength: number
+  params: { columnCount: number; rowLength: number }
 ): TerminalRowSelection | null => {
+  const { columnCount, rowLength } = params;
   const range = orderedRangeOf(state);
-  if (line < range.start.line || line > range.end.line || rowLength <= 0) {
+  if (line < range.start.line || line > range.end.line) {
     return null;
   }
+  // A row without text has nothing to highlight, unless a marker sits on it.
+  const isMarkerRow = line === range.start.line || line === range.end.line;
+  if (rowLength <= 0 && !isMarkerRow) {
+    return null;
+  }
+  const lastColumn = Math.max(0, columnCount - 1);
   const clampColumn = (col: number): number => {
-    return Math.min(Math.max(col, 0), rowLength - 1);
+    return Math.min(Math.max(col, 0), lastColumn);
   };
   return {
     activeMarker: state.activeMarker,

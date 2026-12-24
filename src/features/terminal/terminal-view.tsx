@@ -19,6 +19,7 @@ import type {
 } from '@/features/terminal/terminal-selection';
 import { terminalViewUtil } from '@/features/terminal/terminal-view-util';
 import type { TerminalRowPiece } from '@/features/terminal/terminal-view-util';
+import type { TerminalMousePosition } from '@/services/terminal/key-sequences';
 import { terminalUnicodeWidthUtil } from '@/services/terminal/terminal-unicode-provider';
 import type { StyledRow, StyledSegment, TerminalSnapshot } from '@/services/terminal/terminal-serializer';
 
@@ -43,6 +44,9 @@ export type TerminalViewProps = TerminalFontProps & {
   onSelectionMarkerSwitch?(): void;
   onSelectionMove?(position: TerminalSelectionPosition): void;
   onSurfaceLayout?(size: { heightPx: number; widthPx: number }): void;
+  // A tap on the remote surface, a touch that ended without drifting past the
+  // slop, dragging or holding into a long-press, at the cell under the finger.
+  onTap?(position: TerminalMousePosition): void;
   // Scrolls the local surface once so this line sits at the top, instead of
   // following the tail: a selection document opens on the window the live
   // screen showed.
@@ -61,6 +65,7 @@ type TerminalRowProps = TerminalFontProps & {
 };
 
 type TerminalRowChunkProps = TerminalFontProps & {
+  columnCount: number;
   composedColumn: number | null;
   composedText: string | null;
   cursorColumn: number | null;
@@ -226,6 +231,7 @@ const areTerminalRowChunkPropsEqual = (
   next: TerminalRowChunkProps
 ): boolean => {
   return (
+    previous.columnCount === next.columnCount &&
     previous.firstLine === next.firstLine &&
     previous.rows.length === next.rows.length &&
     isSameFont(previous, next) &&
@@ -243,6 +249,7 @@ const areTerminalRowChunkPropsEqual = (
 // A Fragment rather than a wrapper View, so layout, content height and scroll
 // geometry are those of a flat list of rows.
 const TerminalRowChunk = memo(function TerminalRowChunk({
+  columnCount,
   composedColumn,
   composedText,
   cursorColumn,
@@ -258,7 +265,9 @@ const TerminalRowChunk = memo(function TerminalRowChunk({
         const line = firstLine + index;
         const isCursorRow = line === cursorLine;
         const rowSelection =
-          selection === null ? null : rowSelectionOf(selection, line, rowWidthOf(row));
+          selection === null
+            ? null
+            : rowSelectionOf(selection, line, { columnCount, rowLength: rowWidthOf(row) });
         return (
           <TerminalRow
             {...font}
@@ -292,6 +301,7 @@ export function TerminalView({
   onSelectionMarkerSwitch,
   onSelectionMove,
   onSurfaceLayout,
+  onTap,
   pinnedTopLine,
   selection = null,
   selectionMoveMode = 'relative',
@@ -681,7 +691,7 @@ export function TerminalView({
       if (locationX === null || locationY === null || locationX === undefined || locationY === undefined) {
         return null;
       }
-      return terminalViewUtil.wheelCellFromPoint({
+      return terminalViewUtil.cellFromPoint({
         charWidthPx: charWidthPx ?? 0,
         lineHeight,
         viewportHeightPx: viewportHeightPxRef.current,
@@ -698,6 +708,11 @@ export function TerminalView({
       // same distance at which the overlay itself abandons the press.
       onMoveShouldSetPanResponder: (_event, gestureState) => {
         return Math.abs(gestureState.dy) >= constant.terminal.gesture.longPressSlopPx;
+      },
+      // A claimed drag is no tap either: dropping the pending press here keeps
+      // the release from clicking, whatever the overlay's own move handler saw.
+      onPanResponderGrant: () => {
+        cancelLongPress();
       },
       onPanResponderMove: (event, gestureState) => {
         cancelLongPress();
@@ -890,7 +905,29 @@ export function TerminalView({
     }
   };
 
+  // The press is still pending when the touch ends only if the finger never
+  // strayed past the slop, never dragged and never held into a long-press:
+  // what is left is a tap, which reports the cell it started on.
   const handleOverlayTouchEnd = (): void => {
+    const start = longPressStartRef.current;
+    cancelLongPress();
+    if (start === null || onTap === undefined || !isRemoteScroll) {
+      return;
+    }
+    const cell = terminalViewUtil.cellFromPoint({
+      charWidthPx: charWidthPx ?? 0,
+      lineHeight,
+      viewportHeightPx: viewportHeightPxRef.current,
+      viewportWidthPx: viewportWidthPxRef.current,
+      xPx: start.locationX,
+      yPx: start.locationY,
+    });
+    onTap({ x: cell.x, xPx: start.locationX, y: cell.y, yPx: start.locationY });
+  };
+
+  // The system took the touch away (a notification swipe, an edge gesture):
+  // the finger never chose to lift, so it is no tap.
+  const handleOverlayTouchCancel = (): void => {
     cancelLongPress();
   };
 
@@ -923,6 +960,7 @@ export function TerminalView({
     return (
       <TerminalRowChunk
         boldFontFamily={boldFontFamily}
+        columnCount={snapshot.columnCount}
         composedColumn={chunkComposedText === null ? null : snapshot.cursor.x}
         composedText={chunkComposedText}
         cursorColumn={hasCursor && isCursorVisible ? snapshot.cursor.x : null}
@@ -954,7 +992,7 @@ export function TerminalView({
   // active so drags move the marker instead of scrolling.
   const selectionOverlay = (
     <View
-      onTouchCancel={handleOverlayTouchEnd}
+      onTouchCancel={handleOverlayTouchCancel}
       onTouchEnd={handleOverlayTouchEnd}
       onTouchMove={handleOverlayTouchMove}
       onTouchStart={handleOverlayTouchStart}

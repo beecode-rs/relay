@@ -7,7 +7,7 @@ The detail behind the [README](../../README.md) feature list — settings, edge 
 - **Servers** — connect to any number of SSH servers; password, private key, or device-key auth; one-shot Test Connection; clone an existing server; per-server remote working directory picked from an SSH folder browser.
 - **Device SSH key** — a key generated on the device, installable onto a server straight from the server form; rename, regenerate, remove, or copy it in settings.
 - **Host keys (TOFU)** — first connect shows the key's SHA256 fingerprint for accept/reject; accepted keys are kept as known_hosts-format lines.
-- **Terminal** — interactive `xterm-256color` shell; extra-keys row with special, F1–F12, and select layers; hidden-keyboard input; live PTY resize; pinch-to-zoom or settings font size; full screen from a floating button; landscape layout; text selection with copy; modifier lock; scrollback with tmux-aware remote scrolling.
+- **Terminal** — interactive `xterm-256color` shell; extra-keys row with special, F1–F12, and select layers; hidden-keyboard input; live PTY resize; pinch-to-zoom or settings font size; full screen from a floating button; landscape layout; text selection with copy; modifier lock; scrollback with tmux-aware remote scrolling; tap to click inside programs that track the mouse.
 - **tmux sessions** — a drawer to switch, create, rename, clone, and delete sessions; sessions survive disconnects and re-attach automatically; tmux install prompt when it is missing.
 - **Multi-server** — stay connected to several servers at once and switch between them from the side menu.
 - **Settings** — light/dark/system theming, terminal preferences, SSH key management, a biometric app lock, and an about screen.
@@ -57,8 +57,9 @@ The detail behind the [README](../../README.md) feature list — settings, edge 
 - Adjustable font size: pinch to zoom, or pick a size in settings.
 - Dedicated landscape layout.
 - Full screen: a floating button at the terminal's top-right corner dismisses the keyboard and hides the extra keys and the header, so the terminal fills the screen and runs under the status bar and the camera cutout, in landscape also under a cutout on the screen's edge. The button stays on screen (kept clear of the cutout) and a second tap brings the keyboard toggle, extra keys and header back. Full screen is for reading: with the extra keys gone there is no keyboard toggle, so leave it to type.
-- Text selection with copy to clipboard, and optional selection-follows-finger.
+- Text selection with copy to clipboard, and optional selection-follows-finger. The markers move freely across the whole row, through the empty space next to shorter lines too, and keep their column when moved up or down; only text is copied, never the empty space.
 - Around 1000 rows of local scrollback; when tmux is attached (or a program tracks the mouse), scroll gestures are forwarded to the remote side instead.
+- Tap to click inside a program that tracks the mouse (opencode, vim, lazygit, tmux with mouse on): the tap reaches the remote side as a left click on the tapped cell, so collapsible sections, links and buttons react to it as they do to a mouse click on desktop. A long-press still starts a text selection and a drag still scrolls.
 - Clean disconnect from the terminal's close action.
 - Known behavior: typing `exit` in a detached terminal session ends the shell and leaves the screen on a Disconnected overlay with a Reconnect action — it should close the terminal screen and go back to the server list instead (see the planned list in the README).
 
