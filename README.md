@@ -48,7 +48,7 @@ The titles link to each feature's section in [resource/docs/features.md](resourc
 - **Test Connection** — a one-shot check in the server form, with host-key accept/reject.
 - **Host keys (TOFU)** — verified trust-on-first-use on connect, with SHA256 fingerprints and known_hosts-format storage.
 - **Terminal** — an interactive xterm-256color PTY shell with live resize and a dedicated landscape layout.
-- **Extra keys row** — ESC, TAB, CTRL, ALT, and arrows, plus an F1–F12 layer, with hidden-keyboard input.
+- **Extra keys row**: ESC, `~`, TAB, SHIFT, CTRL, ALT, and arrows, plus an F1-F12 layer, with hidden-keyboard input, sticky modifiers and hold-to-repeat arrows.
 - **Text selection** — select text in the terminal, with optional selection-follows-finger.
 - **Pinch to zoom** — adjust the terminal font size with a pinch, or pick a size in settings.
 - **tmux sessions** — a drawer to switch, create, rename, clone, and delete sessions, so long-running remote programs survive disconnects.
@@ -65,7 +65,7 @@ Done:
 - [x] Device SSH key: generated on the device, installable onto a server from the server form, rename/regenerate in settings
 - [x] SSH connection with TOFU host-key verification (SHA256 fingerprints, known_hosts-format lines)
 - [x] Interactive xterm-256color PTY terminal
-- [x] Extra keys row (ESC/TAB/CTRL/ALT/arrows, F1–F12) and hidden-keyboard input
+- [x] Extra keys row (ESC, ~, TAB, SHIFT, CTRL, ALT, arrows, F1-F12) and hidden-keyboard input
 - [x] PTY resize, with the terminal padded above the keyboard
 - [x] Keyboard-aware server form (stays reachable above the keyboard)
 - [x] tmux sessions drawer (switch, create, rename, clone, delete)

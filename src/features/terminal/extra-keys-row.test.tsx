@@ -1,6 +1,7 @@
-import { fireEvent, render, screen } from '@testing-library/react-native';
+import { act, fireEvent, render, screen } from '@testing-library/react-native';
 import type { ReactElement } from 'react';
 
+import { constant } from '@/constants/constant';
 import {
   EXTRA_KEY_LABELS,
   FUNCTION_KEY_LABELS,
@@ -22,6 +23,7 @@ type MountedRow = SelectionSpies & {
   onToggleKeyboard: jest.Mock;
   onWrite: jest.Mock;
   rerender(props: Partial<ExtraKeysRowProps>): Promise<void>;
+  unmount(): Promise<void>;
 };
 
 const buildRow = (
@@ -42,6 +44,7 @@ const buildRow = (
       isConnected
       isKeyboardVisible
       isLandscape={false}
+      isModifierLocked={false}
       onModifierLongPress={spies.onModifierLongPress}
       onModifierTap={spies.onModifierTap}
       onModifierUsed={spies.onModifierUsed}
@@ -73,6 +76,7 @@ const renderRow = async (props: Partial<ExtraKeysRowProps> = {}): Promise<Mounte
     rerender(nextProps: Partial<ExtraKeysRowProps>) {
       return view.rerender(buildRow(spies, nextProps));
     },
+    unmount: view.unmount,
   };
 };
 
@@ -102,10 +106,11 @@ const flexDirectionOf = (testID: string): unknown => {
 };
 
 describe('ExtraKeysRow', () => {
-  it('renders both Termux rows with all fourteen keys', async () => {
+  it('renders both Termux rows with all sixteen keys', async () => {
     await renderRow();
     expect(EXTRA_KEY_LABELS).toEqual([
       'ESC',
+      '~',
       '/',
       '-',
       'HOME',
@@ -113,6 +118,7 @@ describe('ExtraKeysRow', () => {
       'END',
       'PGUP',
       'TAB',
+      'SHIFT',
       'CTRL',
       'ALT',
       '←',
@@ -194,8 +200,18 @@ describe('ExtraKeysRow', () => {
     expect(onWrite).toHaveBeenCalledWith('|');
   });
 
+  it('sends tilde from the tilde key', async () => {
+    const { onWrite } = await renderRow();
+    await fireEvent.press(key('~'));
+    expect(onWrite).toHaveBeenLastCalledWith('~');
+  });
+
   it('reports modifier taps and long-press lock requests', async () => {
     const { onModifierLongPress, onModifierTap } = await renderRow();
+    await fireEvent.press(key('SHIFT'));
+    expect(onModifierTap).toHaveBeenCalledWith('shift');
+    await fireEvent(key('SHIFT'), 'longPress');
+    expect(onModifierLongPress).toHaveBeenCalledWith('shift');
     await fireEvent.press(key('CTRL'));
     expect(onModifierTap).toHaveBeenCalledWith('ctrl');
     await fireEvent(key('CTRL'), 'longPress');
@@ -204,6 +220,38 @@ describe('ExtraKeysRow', () => {
     expect(onModifierTap).toHaveBeenCalledWith('alt');
     await fireEvent(key('ALT'), 'longPress');
     expect(onModifierLongPress).toHaveBeenCalledWith('alt');
+  });
+
+  it('composes an armed shift modifier into the character keys and consumes it', async () => {
+    const { onModifierUsed, onWrite } = await renderRow({ armedModifier: 'shift' });
+    await fireEvent.press(key('/'));
+    await fireEvent.press(key('-'));
+    await fireEvent.press(key('~'));
+    expect(onWrite.mock.calls.map(([sequence]) => { return sequence; })).toEqual(['?', '_', '~']);
+    expect(onModifierUsed).toHaveBeenCalledTimes(3);
+  });
+
+  it('sends back-tab for shift on the tab key', async () => {
+    const { onWrite } = await renderRow({ armedModifier: 'shift' });
+    await fireEvent.press(key('TAB'));
+    expect(onWrite).toHaveBeenLastCalledWith('\x1b[Z');
+  });
+
+  it('sends the shifted arrow sequence for shift on an arrow key', async () => {
+    const { onWrite } = await renderRow({ armedModifier: 'shift', isApplicationCursorMode: true });
+    await fireEvent.press(key('↑'));
+    expect(onWrite).toHaveBeenLastCalledWith('\x1b[1;2A');
+  });
+
+  it('sends the shifted function key sequence for shift on a function key', async () => {
+    const { onWrite } = await renderRow({ armedModifier: 'shift' });
+    await fireEvent.press(layersButton());
+    await fireEvent.press(key('F5'));
+    await fireEvent.press(key('F1'));
+    expect(onWrite.mock.calls.map(([sequence]) => { return sequence; })).toEqual([
+      '\x1b[15;2~',
+      '\x1b[1;2P',
+    ]);
   });
 
   it('composes an armed ctrl modifier into the next character key and consumes it', async () => {
@@ -323,6 +371,160 @@ describe('ExtraKeysRow', () => {
     await rerender({ armedModifier: null });
     expect(activeBackgroundOf(key('CTRL'))).toBeNull();
   });
+
+  it('marks a sticky modifier with a dot, with no press in progress', async () => {
+    const { rerender } = await renderRow({ armedModifier: 'ctrl', isModifierLocked: true });
+    expect(screen.getByTestId('extra-key-sticky-ctrl')).toBeTruthy();
+    expect(screen.queryByTestId('extra-key-sticky-shift')).toBeNull();
+    expect(screen.queryByTestId('extra-key-sticky-alt')).toBeNull();
+    await rerender({ armedModifier: 'shift', isModifierLocked: true });
+    expect(screen.queryByTestId('extra-key-sticky-ctrl')).toBeNull();
+    expect(screen.getByTestId('extra-key-sticky-shift')).toBeTruthy();
+    await rerender({ armedModifier: null, isModifierLocked: true });
+    expect(screen.queryByTestId('extra-key-sticky-shift')).toBeNull();
+  });
+
+  it('keeps the dot off a one-shot modifier', async () => {
+    const { rerender } = await renderRow({ armedModifier: 'alt', isModifierLocked: false });
+    expect(activeBackgroundOf(key('ALT'))).toBe('#5c5c8a');
+    expect(screen.queryByTestId('extra-key-sticky-alt')).toBeNull();
+    await rerender({ armedModifier: 'alt', isModifierLocked: true });
+    expect(screen.getByTestId('extra-key-sticky-alt')).toBeTruthy();
+    await rerender({ armedModifier: null, isModifierLocked: false });
+    expect(screen.queryByTestId('extra-key-sticky-alt')).toBeNull();
+  });
+
+  describe('hold-to-repeat', () => {
+    const writtenSequences = (onWrite: jest.Mock): string[] => {
+      return onWrite.mock.calls.map(([sequence]) => {
+        return sequence;
+      });
+    };
+
+    beforeEach(() => {
+      jest.useFakeTimers();
+    });
+
+    afterEach(() => {
+      jest.useRealTimers();
+    });
+
+    it('sends a tapped arrow once, on touch down', async () => {
+      const { onWrite } = await renderRow();
+      await fireEvent(key('↑'), 'pressIn');
+      await fireEvent(key('↑'), 'pressOut');
+      await fireEvent.press(key('↑'));
+      expect(writtenSequences(onWrite)).toEqual(['\x1b[A']);
+    });
+
+    it('sends an arrow once to a screen-reader press, which has no touch down', async () => {
+      const { onWrite } = await renderRow();
+      await fireEvent.press(key('↑'));
+      await fireEvent.press(key('↑'));
+      expect(writtenSequences(onWrite)).toEqual(['\x1b[A', '\x1b[A']);
+    });
+
+    it('waits for the initial delay, then repeats a held arrow on the interval', async () => {
+      const { onWrite } = await renderRow();
+      const { initialDelayMs, intervalMs } = constant.keyboard.repeat;
+      await fireEvent(key('→'), 'pressIn');
+      await act(async () => {
+        jest.advanceTimersByTime(initialDelayMs - 1);
+      });
+      expect(writtenSequences(onWrite)).toEqual(['\x1b[C']);
+      await act(async () => {
+        jest.advanceTimersByTime(1);
+      });
+      expect(writtenSequences(onWrite)).toEqual(['\x1b[C', '\x1b[C']);
+      await act(async () => {
+        jest.advanceTimersByTime(intervalMs * 2);
+      });
+      expect(writtenSequences(onWrite)).toEqual(['\x1b[C', '\x1b[C', '\x1b[C', '\x1b[C']);
+    });
+
+    it('stops repeating when the arrow is released', async () => {
+      const { onWrite } = await renderRow();
+      const { initialDelayMs, intervalMs } = constant.keyboard.repeat;
+      await fireEvent(key('↓'), 'pressIn');
+      await act(async () => {
+        jest.advanceTimersByTime(initialDelayMs);
+      });
+      await fireEvent(key('↓'), 'pressOut');
+      await fireEvent.press(key('↓'));
+      await act(async () => {
+        jest.advanceTimersByTime(intervalMs * 10);
+      });
+      expect(writtenSequences(onWrite)).toEqual(['\x1b[B', '\x1b[B']);
+    });
+
+    it('stops repeating when the row unmounts mid-hold', async () => {
+      const { onWrite, unmount } = await renderRow();
+      const { initialDelayMs } = constant.keyboard.repeat;
+      await fireEvent(key('↑'), 'pressIn');
+      await act(async () => {
+        jest.advanceTimersByTime(initialDelayMs);
+      });
+      await unmount();
+      await act(async () => {
+        jest.advanceTimersByTime(initialDelayMs);
+      });
+      expect(writtenSequences(onWrite)).toEqual(['\x1b[A', '\x1b[A']);
+    });
+
+    it('repeats in the cursor mode of the latest render', async () => {
+      const { onWrite, rerender } = await renderRow();
+      const { initialDelayMs } = constant.keyboard.repeat;
+      await fireEvent(key('↑'), 'pressIn');
+      await rerender({ isApplicationCursorMode: true });
+      await act(async () => {
+        jest.advanceTimersByTime(initialDelayMs);
+      });
+      expect(writtenSequences(onWrite)).toEqual(['\x1b[A', '\x1bOA']);
+    });
+
+    it('composes a one-shot modifier into the first key only', async () => {
+      const { onModifierUsed, onWrite, rerender } = await renderRow({ armedModifier: 'shift' });
+      const { initialDelayMs } = constant.keyboard.repeat;
+      await fireEvent(key('↑'), 'pressIn');
+      // The screen disarms a one-shot modifier once its key consumed it.
+      await rerender({ armedModifier: null });
+      await act(async () => {
+        jest.advanceTimersByTime(initialDelayMs);
+      });
+      expect(writtenSequences(onWrite)).toEqual(['\x1b[1;2A', '\x1b[A']);
+      expect(onModifierUsed).toHaveBeenCalledTimes(1);
+    });
+
+    it('composes a sticky modifier into every repeat', async () => {
+      const { onWrite } = await renderRow({ armedModifier: 'shift', isModifierLocked: true });
+      const { initialDelayMs, intervalMs } = constant.keyboard.repeat;
+      await fireEvent(key('→'), 'pressIn');
+      await act(async () => {
+        jest.advanceTimersByTime(initialDelayMs + intervalMs);
+      });
+      expect(writtenSequences(onWrite)).toEqual(['\x1b[1;2C', '\x1b[1;2C', '\x1b[1;2C']);
+    });
+
+    it('does not repeat a held key that is not an arrow', async () => {
+      const { onWrite } = await renderRow();
+      await fireEvent(key('PGUP'), 'pressIn');
+      await act(async () => {
+        jest.advanceTimersByTime(constant.keyboard.repeat.initialDelayMs * 2);
+      });
+      expect(onWrite).not.toHaveBeenCalled();
+    });
+
+    it('sends nothing from a held arrow while disconnected', async () => {
+      const { onWrite } = await renderRow({ isConnected: false });
+      await fireEvent(key('↑'), 'pressIn');
+      await act(async () => {
+        jest.advanceTimersByTime(constant.keyboard.repeat.initialDelayMs * 2);
+      });
+      await fireEvent(key('↑'), 'pressOut');
+      expect(onWrite).not.toHaveBeenCalled();
+    });
+  });
+
   it('disables the marker and copy keys while no selection is active', async () => {
     await renderRow({ isSelectionAcceptable: false });
     await fireEvent.press(layersButton());

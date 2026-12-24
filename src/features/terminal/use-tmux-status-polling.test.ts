@@ -11,6 +11,7 @@ const { pollIntervalBackoffMs, pollIntervalClosedMs, pollIntervalMs } = constant
 const statusOf = (overrides: Partial<TmuxSessionStatus> = {}): TmuxSessionStatus => {
   return {
     hasBell: false,
+    hasForegroundCommand: false,
     isAttachedByApp: true,
     isAttachedElsewhere: false,
     isBellActive: false,
@@ -166,6 +167,7 @@ describe('useTmuxStatusPolling', () => {
       isFinished: false,
       isIdle: false,
       isOpen: true,
+      isRunning: false,
       isWorking: false,
     });
   });
@@ -208,11 +210,28 @@ describe('useTmuxStatusPolling', () => {
     await advance(pollIntervalClosedMs);
     const first = hook.result.current.statusesByProfileId;
 
-    session.statuses = [statusOf({ isRunning: true, lastOutputAtMs: 99, panePids: [2], windows: 4 })];
+    session.statuses = [
+      statusOf({ hasForegroundCommand: true, isIdle: false, lastOutputAtMs: 99, panePids: [2], windows: 4 }),
+    ];
     await advance(pollIntervalClosedMs);
 
     expect(session.calls).toHaveLength(2);
     expect(hook.result.current.statusesByProfileId).toBe(first);
+  });
+
+  it('publishes when a process starts in a session', async () => {
+    const session = createFakeSession();
+    const { hook } = await renderPolling({ a: session });
+    await advance(pollIntervalClosedMs);
+    const first = hook.result.current.statusesByProfileId;
+
+    // Steady light blue with a running process that printed nothing lately.
+    session.statuses = [statusOf({ isRunning: true, isWorking: false })];
+    await advance(pollIntervalClosedMs);
+
+    expect(session.calls).toHaveLength(2);
+    expect(hook.result.current.statusesByProfileId).not.toBe(first);
+    expect(hook.result.current.statusesByProfileId.a.work).toEqual({ ...first.a.work, isRunning: true });
   });
 
   it('returns to the closed rate when a dot changes', async () => {

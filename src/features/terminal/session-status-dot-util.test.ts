@@ -9,21 +9,35 @@ const toState = (params: Partial<SessionDotState> = {}): SessionDotState => {
     isFinished: false,
     isIdle: false,
     isOpen: false,
+    isRunning: false,
     isWorking: false,
     ...params,
   };
 };
 
 describe('sessionStatusDotUtil.toFill', () => {
-  it('follows the precedence bell, working, finished, idle, open, active', () => {
-    const everything = toState({ isBellActive: true, isFinished: true, isIdle: true, isOpen: true, isWorking: true });
+  it('follows the precedence bell, working, finished, idle, open, active, empty', () => {
+    const everything = toState({
+      isBellActive: true,
+      isFinished: true,
+      isIdle: true,
+      isOpen: true,
+      isRunning: true,
+      isWorking: true,
+    });
 
     expect(sessionStatusDotUtil.toFill({ session: everything })).toBe('bell');
     expect(sessionStatusDotUtil.toFill({ session: { ...everything, isBellActive: false } })).toBe('working');
     expect(sessionStatusDotUtil.toFill({ session: toState({ isFinished: true, isIdle: true }) })).toBe('finished');
-    expect(sessionStatusDotUtil.toFill({ session: toState({ isIdle: true, isOpen: true }) })).toBe('empty');
-    expect(sessionStatusDotUtil.toFill({ session: toState({ isOpen: true }) })).toBe('open');
-    expect(sessionStatusDotUtil.toFill({ session: toState() })).toBe('active');
+    expect(sessionStatusDotUtil.toFill({ session: toState({ isIdle: true, isOpen: true, isRunning: true }) })).toBe(
+      'empty'
+    );
+    expect(sessionStatusDotUtil.toFill({ session: toState({ isOpen: true, isRunning: true }) })).toBe('open');
+    expect(sessionStatusDotUtil.toFill({ session: toState({ isRunning: true }) })).toBe('active');
+  });
+
+  it('keeps the dot of a session without a process empty, whatever it printed lately', () => {
+    expect(sessionStatusDotUtil.toFill({ session: toState() })).toBe('empty');
   });
 
   it('does not show finished for the open session', () => {
@@ -80,5 +94,7 @@ describe('sessionStatusDotUtil.toLabel', () => {
       'attached in this app, working'
     );
     expect(sessionStatusDotUtil.toLabel({ session: toState({ isBellActive: true, isIdle: true }) })).toBe('idle, bell');
+    expect(sessionStatusDotUtil.toLabel({ session: toState({ isRunning: true }) })).toBe('running');
+    expect(sessionStatusDotUtil.toLabel({ session: toState() })).toBe('idle');
   });
 });

@@ -1274,6 +1274,7 @@ export function TerminalScreen({
           isConnected={isTerminalActive}
           isKeyboardVisible={isKeyboardVisible}
           isLandscape={isLandscape}
+          isModifierLocked={isModifierLocked}
           onModifierLongPress={handleModifierLongPress}
           onModifierTap={handleModifierTap}
           onModifierUsed={handleModifierUsed}

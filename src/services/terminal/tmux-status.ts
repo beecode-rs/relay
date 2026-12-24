@@ -10,14 +10,39 @@ const PANE_PREFIX = 'P:';
 const PROCESS_PREFIX = 'R:';
 const SESSION_PREFIX = 'S:';
 
+// pane_current_command names the process in the foreground of a pane: the
+// shell itself while it shows a prompt, or the program launched from it.
+// Everything that is not one of these is a program.
+const SHELL_COMMAND_NAMES = [
+  'ash',
+  'bash',
+  'csh',
+  'dash',
+  'elvish',
+  'fish',
+  'ksh',
+  'mksh',
+  'nu',
+  'powershell',
+  'pwsh',
+  'sh',
+  'tcsh',
+  'xonsh',
+  'zsh',
+];
+
 const SESSION_FORMAT = 'S:#{session_windows}:#{session_name}';
-const PANE_FORMAT = 'P:#{window_activity}:#{window_bell_flag}:#{pane_pid}:#{pane_dead}:#{session_name}';
+// The command name sits before the session name, so a ':' inside it splits
+// neither the rest of the row nor the session name.
+const PANE_FORMAT =
+  'P:#{window_activity}:#{window_bell_flag}:#{pane_pid}:#{pane_dead}:#{pane_current_command}:#{session_name}';
 const CLIENT_FORMAT = 'C:#{client_activity}:#{client_tty}:#{client_session}';
 
 export type TmuxStatusSessionRow = { name: string; windows: number };
 
 export type TmuxStatusPaneRow = {
   activity: number;
+  commandName: string;
   hasBell: boolean;
   isDead: boolean;
   pid: number;
@@ -36,6 +61,10 @@ export type TmuxStatusSnapshot = {
 
 // What tmux itself reports about one session on one poll.
 export type TmuxSessionFacts = {
+  // A live pane has a program in its foreground that is not the shell, as
+  // after `tmux new-session htop`. That program is the pane's own process, so
+  // it is nobody's child and the process tree sample alone would miss it.
+  hasForegroundCommand: boolean;
   hasBell: boolean;
   isAttachedByApp: boolean;
   isAttachedElsewhere: boolean;
@@ -94,6 +123,9 @@ export const tmuxStatusUtil = {
         hasBell: sessionPanes.some((paneRow) => {
           return paneRow.hasBell;
         }),
+        hasForegroundCommand: sessionPanes.some((paneRow) => {
+          return tmuxStatusUtil._isProgramInForeground({ paneRow });
+        }),
         isAttachedByApp: sessionClients.some((clientRow) => {
           return clientRow.tty === ownClientTty;
         }),
@@ -115,6 +147,20 @@ export const tmuxStatusUtil = {
         windows: row.windows,
       };
     });
+  },
+
+  // A dead pane keeps the name of the command that ended, and a shell script
+  // runs under its interpreter, which reads the same as an idle prompt: the
+  // process tree sample is what finds a script.
+  _isProgramInForeground(params: { paneRow: TmuxStatusPaneRow }): boolean {
+    const { commandName, isDead } = params.paneRow;
+    if (isDead || commandName === '') {
+      return false;
+    }
+    // A login shell carries a leading dash.
+    const name = commandName.replace(/^-/, '').split('/').pop() ?? '';
+
+    return !SHELL_COMMAND_NAMES.includes(name);
   },
 
   _toRows<T>(params: { lines: string[]; prefix: string; toRow(fields: string[]): T | null }): T[] {
@@ -143,16 +189,17 @@ export const tmuxStatusUtil = {
   },
 
   _toPaneRow(fields: string[]): TmuxStatusPaneRow | null {
-    if (fields.length < 5) {
+    if (fields.length < 6) {
       return null;
     }
 
     return {
       activity: tmuxStatusUtil._toNumber(fields[0]),
+      commandName: fields.slice(4, -1).join(FIELD_SEPARATOR),
       hasBell: fields[1] === '1',
       isDead: fields[3] === '1',
       pid: tmuxStatusUtil._toNumber(fields[2]),
-      sessionName: fields.slice(4).join(FIELD_SEPARATOR),
+      sessionName: fields[fields.length - 1],
     };
   },
 

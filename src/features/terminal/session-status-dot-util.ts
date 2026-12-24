@@ -2,7 +2,14 @@ import type { TmuxSessionStatus } from '@/services/terminal/tmux-session-status'
 
 export type SessionDotState = Pick<
   TmuxSessionStatus,
-  'isAttachedByApp' | 'isAttachedElsewhere' | 'isBellActive' | 'isFinished' | 'isIdle' | 'isOpen' | 'isWorking'
+  | 'isAttachedByApp'
+  | 'isAttachedElsewhere'
+  | 'isBellActive'
+  | 'isFinished'
+  | 'isIdle'
+  | 'isOpen'
+  | 'isRunning'
+  | 'isWorking'
 >;
 
 export type SessionDotFill = 'active' | 'bell' | 'empty' | 'finished' | 'open' | 'working';
@@ -23,7 +30,9 @@ export const sessionDotColor = {
 
 export const sessionStatusDotUtil = {
   // First match wins. Working beats open on purpose: a script printing in
-  // the open session shows as working.
+  // the open session shows as working. Light blue needs a running process: a
+  // session that only printed, a prompt redrawn on focus or resize, stays
+  // empty.
   toFill(params: { session: SessionDotState }): SessionDotFill {
     const { session } = params;
     if (session.isBellActive) {
@@ -41,8 +50,11 @@ export const sessionStatusDotUtil = {
     if (session.isOpen) {
       return 'open';
     }
+    if (session.isRunning) {
+      return 'active';
+    }
 
-    return 'active';
+    return 'empty';
   },
 
   toRing(params: { session: SessionDotState }): SessionDotRing {
@@ -134,8 +146,11 @@ export const sessionStatusDotUtil = {
     if (session.isOpen) {
       return 'open in this app';
     }
+    if (session.isRunning) {
+      return 'running';
+    }
 
-    return 'active';
+    return 'idle';
   },
 
   _toRingLabel(ring: SessionDotRing): string {

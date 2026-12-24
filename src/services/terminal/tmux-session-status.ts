@@ -11,8 +11,10 @@ export type TmuxSessionStatusSettings = {
 export type TmuxSessionMemory = {
   bellAtMs: number | undefined;
   hasBell: boolean;
+  hasRecentOutput: boolean;
   isFinished: boolean;
-  isWorking: boolean;
+  isOpen: boolean;
+  isRunning: boolean;
   outputChangedAtMs: number;
   outputReportedAtMs: number;
   polledAtMs: number;
@@ -38,7 +40,25 @@ export type TmuxSessionStatusEvaluation = {
 // (working to steady, bell pulse over) shows up as a changed status without
 // any timer of its own. Sessions that disappeared drop out of the returned
 // memory, so a recreated session is looked at afresh.
+//
+// Light blue needs a process. Output alone is not work: a shell redraws its
+// prompt when its pane is focused or resized, so output only decides whether
+// a running session blinks.
 export const tmuxSessionStatusUtil = {
+  // Something runs in the session: a program is in the foreground of one of
+  // its panes, or the shell of a pane has a child process (a background job,
+  // or a shell script, which reads as its interpreter).
+  isRunning(params: { facts: TmuxSessionFacts; parentPids: ReadonlySet<number> }): boolean {
+    const { facts, parentPids } = params;
+    if (facts.hasForegroundCommand) {
+      return true;
+    }
+
+    return facts.panePids.some((panePid) => {
+      return parentPids.has(panePid);
+    });
+  },
+
   evaluate(params: {
     facts: TmuxSessionFacts[];
     memoryByName: ReadonlyMap<string, TmuxSessionMemory>;
@@ -50,17 +70,16 @@ export const tmuxSessionStatusUtil = {
     const memoryByName = new Map<string, TmuxSessionMemory>();
     const statuses = params.facts.map((facts) => {
       const isOpen = facts.name === params.openSessionName;
+      const isRunning = tmuxSessionStatusUtil.isRunning({ facts, parentPids: params.parentPids });
       const memory = tmuxSessionStatusUtil._toMemory({
         facts,
         isOpen,
+        isRunning,
         nowMs: params.nowMs,
         previous: params.memoryByName.get(facts.name),
         settings: params.settings,
       });
       memoryByName.set(facts.name, memory);
-      const isRunning = facts.panePids.some((panePid) => {
-        return params.parentPids.has(panePid);
-      });
 
       return {
         ...facts,
@@ -69,7 +88,7 @@ export const tmuxSessionStatusUtil = {
         isIdle: !isRunning && params.nowMs - memory.outputChangedAtMs >= params.settings.idleMs,
         isOpen,
         isRunning,
-        isWorking: memory.isWorking,
+        isWorking: isRunning && memory.hasRecentOutput,
       };
     });
 
@@ -79,29 +98,33 @@ export const tmuxSessionStatusUtil = {
   _toMemory(params: {
     facts: TmuxSessionFacts;
     isOpen: boolean;
+    isRunning: boolean;
     nowMs: number;
     previous: TmuxSessionMemory | undefined;
     settings: TmuxSessionStatusSettings;
   }): TmuxSessionMemory {
-    const { facts, isOpen, nowMs, previous, settings } = params;
+    const { facts, isOpen, isRunning, nowMs, previous, settings } = params;
     const outputChangedAtMs = tmuxSessionStatusUtil._toOutputChangedAtMs({ facts, nowMs, previous });
-    const isWorking = nowMs - outputChangedAtMs < settings.workingMs;
+    const hasRecentOutput = nowMs - outputChangedAtMs < settings.workingMs;
 
     return {
       bellAtMs: tmuxSessionStatusUtil._toBellAtMs({ facts, nowMs, previous }),
       hasBell: facts.hasBell,
+      hasRecentOutput,
       isFinished: tmuxSessionStatusUtil._toIsFinished({
+        hasRecentOutput,
         isOpen,
-        isWorking,
+        isRunning,
         minWorkingMs: settings.minWorkingMs,
         outputChangedAtMs,
         previous,
       }),
-      isWorking,
+      isOpen,
+      isRunning,
       outputChangedAtMs,
       outputReportedAtMs: facts.lastOutputAtMs,
       polledAtMs: nowMs,
-      workingSinceAtMs: tmuxSessionStatusUtil._toWorkingSinceAtMs({ isWorking, outputChangedAtMs, previous }),
+      workingSinceAtMs: tmuxSessionStatusUtil._toWorkingSinceAtMs({ hasRecentOutput, outputChangedAtMs, previous }),
     };
   },
 
@@ -146,39 +169,56 @@ export const tmuxSessionStatusUtil = {
   },
 
   _toWorkingSinceAtMs(params: {
-    isWorking: boolean;
+    hasRecentOutput: boolean;
     outputChangedAtMs: number;
     previous: TmuxSessionMemory | undefined;
   }): number | undefined {
-    const { isWorking, outputChangedAtMs, previous } = params;
-    if (!isWorking) {
+    const { hasRecentOutput, outputChangedAtMs, previous } = params;
+    if (!hasRecentOutput) {
       return undefined;
     }
-    if (previous?.isWorking === true && previous.workingSinceAtMs !== undefined) {
+    if (previous?.hasRecentOutput === true && previous.workingSinceAtMs !== undefined) {
       return previous.workingSinceAtMs;
     }
 
     return outputChangedAtMs;
   },
 
-  // Finished: worked for at least the minimum time, then went quiet, and has
-  // not been opened since. It outlives the idle timeout and clears once the
-  // session is opened or works again.
+  // Finished: something ran, the session worked for at least the minimum time,
+  // then went quiet or the process stopped, and the session has not been
+  // opened since. It shows at once when the process stops, outlives the idle
+  // timeout and clears once the session is opened or works again. Output
+  // where no process was ever seen, a prompt redrawn on focus or resize,
+  // never marks a session finished.
   _toIsFinished(params: {
+    hasRecentOutput: boolean;
     isOpen: boolean;
-    isWorking: boolean;
+    isRunning: boolean;
     minWorkingMs: number;
     outputChangedAtMs: number;
     previous: TmuxSessionMemory | undefined;
   }): boolean {
-    const { isOpen, isWorking, minWorkingMs, outputChangedAtMs, previous } = params;
-    if (isOpen || isWorking) {
+    const { hasRecentOutput, isOpen, isRunning, minWorkingMs, outputChangedAtMs, previous } = params;
+    if (isOpen || (isRunning && hasRecentOutput)) {
       return false;
     }
-    if (previous?.isWorking !== true) {
+    const isProcessEnded = previous?.isRunning === true && !isRunning;
+
+    // Output without a process on either poll is not work.
+    if (!isRunning && !isProcessEnded) {
       return previous?.isFinished ?? false;
     }
+    // Nothing printed on either poll: a process that ended quietly leaves
+    // the mark as it was.
+    if (!hasRecentOutput && previous?.hasRecentOutput !== true) {
+      return previous?.isFinished ?? false;
+    }
+    // A process that was quiet and then ended printed since, its prompt at
+    // least. Output the user was watching does not count.
+    if (isProcessEnded && previous?.hasRecentOutput !== true) {
+      return previous?.isOpen !== true;
+    }
 
-    return outputChangedAtMs - (previous.workingSinceAtMs ?? outputChangedAtMs) >= minWorkingMs;
+    return outputChangedAtMs - (previous?.workingSinceAtMs ?? outputChangedAtMs) >= minWorkingMs;
   },
 };

@@ -55,8 +55,8 @@ describe('sessionDotLegendUtil.toGroups', () => {
         return item.label;
       });
 
-    expect(labels).toContain(`Working, output in last ${settings.workingMs / 1000} s`);
-    expect(labels).toContain(`Idle, no output for ${settings.idleMs / 60000} min`);
+    expect(labels).toContain(`Running, output in last ${settings.workingMs / 1000} s`);
+    expect(labels).toContain('Idle, nothing running');
     expect(labels).toContain(`Bell in the last ${settings.bellPulseMs / 1000} s`);
   });
 

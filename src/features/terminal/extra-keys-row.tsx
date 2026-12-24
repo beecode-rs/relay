@@ -1,5 +1,5 @@
 import { MaterialCommunityIcons } from '@expo/vector-icons';
-import { useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { Pressable, StyleSheet, Text, View } from 'react-native';
 
 import { constant } from '@/constants/constant';
@@ -18,9 +18,13 @@ const EXTRA_KEY_LAYER_ORDER = ['special', 'function', 'select'] as const;
 
 type ExtraKeyLayerName = (typeof EXTRA_KEY_LAYER_ORDER)[number];
 
+// A held key of this set keeps repeating until the finger lifts.
+const REPEATING_KEYS: readonly TerminalKeyName[] = ['down', 'left', 'right', 'up'];
+
 const SPECIAL_KEY_ROWS: ExtraKeyDefinition[][] = [
   [
     { kind: 'special', key: 'escape', label: 'ESC' },
+    { kind: 'char', char: '~', label: '~', longPressChar: null },
     { kind: 'char', char: '/', label: '/', longPressChar: null },
     { kind: 'char', char: '-', label: '-', longPressChar: '|' },
     { kind: 'special', key: 'home', label: 'HOME' },
@@ -30,6 +34,7 @@ const SPECIAL_KEY_ROWS: ExtraKeyDefinition[][] = [
   ],
   [
     { kind: 'special', key: 'tab', label: 'TAB' },
+    { kind: 'modifier', label: 'SHIFT', modifier: 'shift' },
     { kind: 'modifier', label: 'CTRL', modifier: 'ctrl' },
     { kind: 'modifier', label: 'ALT', modifier: 'alt' },
     { kind: 'special', key: 'left', label: '←' },
@@ -84,6 +89,7 @@ export type ExtraKeysRowProps = {
   isConnected: boolean;
   isKeyboardVisible: boolean;
   isLandscape: boolean;
+  isModifierLocked: boolean;
   onModifierLongPress(modifier: TerminalModifierName): void;
   onModifierTap(modifier: TerminalModifierName): void;
   onModifierUsed(): void;
@@ -100,6 +106,14 @@ const isModifierActive = (
   armedModifier: TerminalModifierName | null
 ): boolean => {
   return definition.kind === 'modifier' && definition.modifier === armedModifier;
+};
+
+const isRepeatingKey = (definition: ExtraKeyDefinition): boolean => {
+  return definition.kind === 'special' && REPEATING_KEYS.includes(definition.key);
+};
+
+const stickyDotTestIdOf = (modifier: TerminalModifierName): string => {
+  return `extra-key-sticky-${modifier}`;
 };
 
 // The icon shows what a tap will do, not the current keyboard state.
@@ -138,6 +152,7 @@ export function ExtraKeysRow({
   isConnected,
   isKeyboardVisible,
   isLandscape,
+  isModifierLocked,
   onModifierLongPress,
   onModifierTap,
   onModifierUsed,
@@ -150,6 +165,11 @@ export function ExtraKeysRow({
 }: ExtraKeysRowProps) {
   const [layerName, setLayerName] = useState<ExtraKeyLayerName>('special');
   const [wasSelecting, setWasSelecting] = useState(false);
+  // Hold-to-repeat state: the wait before the first repeat, the repeat itself,
+  // and whether the touch in progress already sent its key on touch down.
+  const keyRepeatTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const keyRepeatIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const isKeySentOnPressInRef = useRef(false);
 
   // An ended selection drops the bar back to the first layer, so accepting a
   // copy or cancelling never strands the user on the selection keys.
@@ -168,16 +188,86 @@ export function ExtraKeysRow({
     }
   };
 
-  const handleKeyPress = (definition: ExtraKeyDefinition) => {
+  const sendKey = (definition: ExtraKeyDefinition) => {
     if (definition.kind === 'special') {
       writeSequence(keySequences.sequenceFor({ key: definition.key, isApplicationCursorMode }));
       return;
     }
     if (definition.kind === 'char') {
       writeSequence(definition.char);
+    }
+  };
+
+  // The repeat timer fires between renders, so it must reach the sender of
+  // the latest one: a one-shot modifier consumed by the first key is not
+  // composed into the repeats after it.
+  const sendKeyRef = useRef(sendKey);
+  useEffect(() => {
+    sendKeyRef.current = sendKey;
+  });
+
+  const stopKeyRepeat = useCallback(() => {
+    if (keyRepeatTimeoutRef.current !== null) {
+      clearTimeout(keyRepeatTimeoutRef.current);
+      keyRepeatTimeoutRef.current = null;
+    }
+    if (keyRepeatIntervalRef.current !== null) {
+      clearInterval(keyRepeatIntervalRef.current);
+      keyRepeatIntervalRef.current = null;
+    }
+  }, []);
+
+  // The caller sends the first key itself; the next one follows after the
+  // initial delay, then one on every interval until the repeat is stopped.
+  const startKeyRepeat = (definition: ExtraKeyDefinition) => {
+    stopKeyRepeat();
+    keyRepeatTimeoutRef.current = setTimeout(() => {
+      keyRepeatTimeoutRef.current = null;
+      sendKeyRef.current(definition);
+      keyRepeatIntervalRef.current = setInterval(() => {
+        sendKeyRef.current(definition);
+      }, constant.keyboard.repeat.intervalMs);
+    }, constant.keyboard.repeat.initialDelayMs);
+  };
+
+  // A row that unmounts mid-hold must not keep writing to the session.
+  useEffect(() => {
+    return () => {
+      stopKeyRepeat();
+    };
+  }, [stopKeyRepeat]);
+
+  const handleKeyPressIn = (definition: ExtraKeyDefinition) => {
+    if (!isRepeatingKey(definition)) {
       return;
     }
-    onModifierTap(definition.modifier);
+    // The key goes out on touch down so a hold starts right away; the press
+    // that follows the release must not send it a second time.
+    isKeySentOnPressInRef.current = true;
+    sendKey(definition);
+    startKeyRepeat(definition);
+  };
+
+  const handleKeyPressOut = () => {
+    stopKeyRepeat();
+  };
+
+  const handleKeyPress = (definition: ExtraKeyDefinition) => {
+    if (isRepeatingKey(definition)) {
+      // A touch already sent the key on touch down. Only a screen-reader
+      // activation arrives as a press without a press-in before it.
+      if (isKeySentOnPressInRef.current) {
+        isKeySentOnPressInRef.current = false;
+        return;
+      }
+      sendKey(definition);
+      return;
+    }
+    if (definition.kind === 'modifier') {
+      onModifierTap(definition.modifier);
+      return;
+    }
+    sendKey(definition);
   };
 
   const handleKeyLongPress = (definition: ExtraKeyDefinition) => {
@@ -262,17 +352,31 @@ export function ExtraKeysRow({
             return (
               <View key={rowIndex} style={[styles.keyRow, isLandscape && styles.keyColumn]}>
                 {row.map((definition) => {
+                  const isRepeating = isRepeatingKey(definition);
+                  // The tint alone cannot tell a sticky modifier from a
+                  // one-shot one, so a sticky one carries a dot for as long
+                  // as it stays armed, pressed or not.
+                  const isSticky =
+                    isModifierLocked && isModifierActive(definition, armedModifier);
                   return (
                     <Pressable
                       accessibilityRole="button"
                       disabled={!isConnected}
                       key={definition.label}
-                      onLongPress={() => {
-                        handleKeyLongPress(definition);
-                      }}
+                      onLongPress={
+                        isRepeating
+                          ? undefined
+                          : () => {
+                              handleKeyLongPress(definition);
+                            }
+                      }
                       onPress={() => {
                         handleKeyPress(definition);
                       }}
+                      onPressIn={() => {
+                        handleKeyPressIn(definition);
+                      }}
+                      onPressOut={handleKeyPressOut}
                       style={[
                         styles.key,
                         isLandscape && styles.keyLandscape,
@@ -280,7 +384,15 @@ export function ExtraKeysRow({
                         !isConnected && styles.keyDisabled,
                       ]}
                     >
-                      <Text style={styles.keyLabel}>{definition.label}</Text>
+                      <Text adjustsFontSizeToFit numberOfLines={1} style={styles.keyLabel}>
+                        {definition.label}
+                      </Text>
+                      {isSticky && definition.kind === 'modifier' && (
+                        <View
+                          style={styles.stickyDot}
+                          testID={stickyDotTestIdOf(definition.modifier)}
+                        />
+                      )}
                     </Pressable>
                   );
                 })}
@@ -388,5 +500,14 @@ const styles = StyleSheet.create({
   keyLabel: {
     color: constant.terminal.fg,
     fontSize: 13,
+  },
+  stickyDot: {
+    backgroundColor: constant.terminal.fg,
+    borderRadius: 3,
+    height: 6,
+    position: 'absolute',
+    right: 5,
+    top: 5,
+    width: 6,
   },
 });

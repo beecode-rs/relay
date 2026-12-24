@@ -7,6 +7,7 @@ const { pollBackoffAfterUnchangedCount, pollIntervalBackoffMs, pollIntervalClose
 
 const STATUS: TmuxSessionStatus = {
   hasBell: false,
+  hasForegroundCommand: false,
   isAttachedByApp: true,
   isAttachedElsewhere: false,
   isBellActive: false,
@@ -51,10 +52,10 @@ describe('tmuxPollScheduleUtil', () => {
   it('keeps only the dot fields, so output times and pids are not a change', () => {
     const previous = tmuxPollScheduleUtil.toDotStates({ statuses: [STATUS] });
     const next = tmuxPollScheduleUtil.toDotStates({
-      statuses: [{ ...STATUS, isRunning: false, lastOutputAtMs: 2, panePids: [2], windows: 3 }],
+      statuses: [{ ...STATUS, lastOutputAtMs: 2, panePids: [2], windows: 3 }],
     });
 
-    expect(Object.keys(previous.work)).toHaveLength(7);
+    expect(Object.keys(previous.work)).toHaveLength(8);
     expect(tmuxPollScheduleUtil.isSameDotStates({ next, previous })).toBe(true);
   });
 
@@ -65,6 +66,7 @@ describe('tmuxPollScheduleUtil', () => {
     'isFinished',
     'isIdle',
     'isOpen',
+    'isRunning',
     'isWorking',
   ] as const)('sees a flipped %s as a change', (field) => {
     const previous = tmuxPollScheduleUtil.toDotStates({ statuses: [STATUS] });

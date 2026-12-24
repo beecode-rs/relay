@@ -1179,7 +1179,7 @@ describe('TerminalSession.isRemoteScrollEnabled', () => {
 });
 
 describe('TerminalSession.pollTmuxSessionStatuses', () => {
-  const STATUS_STDOUT = 'S:1:work\nS:1:play\nP:1700000000:0:4101:0:work\nP:1700000000:0:4201:0:play\nC:5:/dev/pts/2:play\nC:9:/dev/pts/7:work\n';
+  const STATUS_STDOUT = 'S:1:work\nS:1:play\nP:1700000000:0:4101:0:zsh:work\nP:1700000000:0:4201:0:zsh:play\nC:5:/dev/pts/2:play\nC:9:/dev/pts/7:work\n';
 
   const createClockHarness = (startAtMs: number) => {
     const clock = { nowMs: startAtMs };

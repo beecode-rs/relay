@@ -58,6 +58,7 @@ export const tmuxPollScheduleUtil = {
           isFinished: status.isFinished,
           isIdle: status.isIdle,
           isOpen: status.isOpen,
+          isRunning: status.isRunning,
           isWorking: status.isWorking,
         };
 
@@ -88,6 +89,7 @@ export const tmuxPollScheduleUtil = {
         before.isFinished === after.isFinished &&
         before.isIdle === after.isIdle &&
         before.isOpen === after.isOpen &&
+        before.isRunning === after.isRunning &&
         before.isWorking === after.isWorking
       );
     });

@@ -13,6 +13,11 @@ export const constant = {
     monoRegularFamily: 'jetBrainsMonoRegular',
   },
   keyboard: {
+    repeat: {
+      // A held key waits this long before it repeats, so a slow tap stays one key.
+      initialDelayMs: 400,
+      intervalMs: 80,
+    },
     sentinel: '\u200b',
   },
   server: {
@@ -86,7 +91,8 @@ export const constant = {
       // Blink toggle rate; a timer toggles two fixed styles instead of
       // animating a color, which would repaint every frame.
       blinkIntervalMs: 1000,
-      // No output for this long, and nothing running, makes a session idle.
+      // No output for this long, and nothing running, empties the dot of the
+      // open session; every other session without a process is already empty.
       idleMs: 300000,
       // A session must work at least this long to be marked finished later.
       minWorkingMs: 2000,
@@ -102,7 +108,7 @@ export const constant = {
       pollIntervalMs: 2000,
       // The remote process tree (`ps`) is sampled at most this often.
       processTreeSampleMs: 10000,
-      // Output younger than this means the session is working.
+      // Output younger than this keeps a session with a running process blinking.
       workingMs: 60000,
     },
   },

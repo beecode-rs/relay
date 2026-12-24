@@ -19,4 +19,10 @@ describe('modifierInput', () => {
   it('leaves multi-character sequences uncomposed for ctrl', () => {
     expect(modifierInput.composeSequence({ modifier: 'ctrl', sequence: '\x1b[A' })).toBe('\x1b[A');
   });
+
+  it('shifts characters and keys for shift', () => {
+    expect(modifierInput.composeSequence({ modifier: 'shift', sequence: 'a' })).toBe('A');
+    expect(modifierInput.composeSequence({ modifier: 'shift', sequence: '\t' })).toBe('\x1b[Z');
+    expect(modifierInput.composeSequence({ modifier: 'shift', sequence: '\x1b[A' })).toBe('\x1b[1;2A');
+  });
 });

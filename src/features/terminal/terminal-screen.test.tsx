@@ -884,6 +884,75 @@ describe('TerminalScreen input wiring', () => {
     await fireEvent.press(screen.getByRole('button', { name: '/' }));
     expect(session.writes).toEqual(['\x0f', '\x0f']);
   });
+
+  it('marks a locked modifier with a dot that clears when it is tapped off', async () => {
+    const session = createFakeSession();
+    await renderScreen(session);
+    await act(async () => {
+      session.emitState({ status: 'connected' });
+    });
+    await fireEvent(screen.getByRole('button', { name: 'CTRL' }), 'longPress');
+    expect(screen.getByTestId('extra-key-sticky-ctrl')).toBeTruthy();
+    await fireEvent.press(screen.getByRole('button', { name: '/' }));
+    expect(screen.getByTestId('extra-key-sticky-ctrl')).toBeTruthy();
+    await fireEvent.press(screen.getByRole('button', { name: 'CTRL' }));
+    expect(screen.queryByTestId('extra-key-sticky-ctrl')).toBeNull();
+    expect(session.writes).toEqual(['\x0f']);
+  });
+
+  it('keeps a locked shift modifier armed across keys until it is tapped again', async () => {
+    const session = createFakeSession();
+    await renderScreen(session);
+    await act(async () => {
+      session.emitState({ status: 'connected' });
+    });
+    await fireEvent(screen.getByRole('button', { name: 'SHIFT' }), 'longPress');
+    expect(screen.getByTestId('extra-key-sticky-shift')).toBeTruthy();
+    await fireEvent.press(screen.getByRole('button', { name: '/' }));
+    await fireEvent.press(screen.getByRole('button', { name: 'TAB' }));
+    await fireEvent.press(screen.getByRole('button', { name: 'SHIFT' }));
+    expect(screen.queryByTestId('extra-key-sticky-shift')).toBeNull();
+    await fireEvent.press(screen.getByRole('button', { name: '/' }));
+    expect(session.writes).toEqual(['?', '\x1b[Z', '/']);
+  });
+
+  it('shifts typed characters from the soft keyboard while shift is armed', async () => {
+    const session = createFakeSession();
+    await renderScreen(session);
+    await act(async () => {
+      session.emitState({ status: 'connected' });
+    });
+    await fireEvent.press(screen.getByRole('button', { name: 'SHIFT' }));
+    await fireEvent.changeText(
+      screen.getByDisplayValue(constant.keyboard.sentinel),
+      `${constant.keyboard.sentinel}cd`
+    );
+    expect(session.writes).toEqual(['Cd']);
+  });
+
+  it('repeats a held arrow key until it is released', async () => {
+    jest.useFakeTimers();
+    try {
+      const session = createFakeSession();
+      await renderScreen(session);
+      await act(async () => {
+        session.emitState({ status: 'connected' });
+      });
+      const upKey = screen.getByRole('button', { name: '↑' });
+      await fireEvent(upKey, 'pressIn');
+      await act(async () => {
+        jest.advanceTimersByTime(constant.keyboard.repeat.initialDelayMs);
+      });
+      await fireEvent(upKey, 'pressOut');
+      await fireEvent.press(upKey);
+      await act(async () => {
+        jest.advanceTimersByTime(constant.keyboard.repeat.intervalMs * 10);
+      });
+      expect(session.writes).toEqual(['\x1b[A', '\x1b[A']);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
 });
 
 describe('TerminalScreen orientation', () => {
@@ -1153,6 +1222,7 @@ describe('TerminalScreen tmux install prompt', () => {
 describe('TerminalScreen session status dots', () => {
   const WORK_STATUS: TmuxSessionStatus = {
     hasBell: false,
+    hasForegroundCommand: false,
     isAttachedByApp: true,
     isAttachedElsewhere: false,
     isBellActive: false,

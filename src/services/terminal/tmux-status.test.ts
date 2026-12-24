@@ -1,6 +1,6 @@
 import { constant } from '@/constants/constant';
 import { tmuxStatusUtil } from '@/services/terminal/tmux-status';
-import type { TmuxStatusSnapshot } from '@/services/terminal/tmux-status';
+import type { TmuxStatusPaneRow, TmuxStatusSnapshot } from '@/services/terminal/tmux-status';
 
 const EMPTY_SNAPSHOT: TmuxStatusSnapshot = { clientRows: [], paneRows: [], parentPids: null, sessionRows: [] };
 
@@ -12,7 +12,8 @@ describe('tmuxStatusUtil.toStatusScript', () => {
     expect(script.endsWith("'")).toBe(true);
     expect(script).toContain('tmux list-sessions -F "S:#{session_windows}:#{session_name}"');
     expect(script).toContain(
-      'tmux list-panes -a -F "P:#{window_activity}:#{window_bell_flag}:#{pane_pid}:#{pane_dead}:#{session_name}"'
+      'tmux list-panes -a -F ' +
+        '"P:#{window_activity}:#{window_bell_flag}:#{pane_pid}:#{pane_dead}:#{pane_current_command}:#{session_name}"'
     );
     expect(script).toContain('tmux list-clients -F "C:#{client_activity}:#{client_tty}:#{client_session}"');
     expect(script).not.toContain('ps -A');
@@ -36,15 +37,22 @@ describe('tmuxStatusUtil.parse', () => {
     const snapshot = tmuxStatusUtil.parse({
       isProcessTreeIncluded: true,
       stdout:
-        'S:2:work\r\nS:1:play\nP:1700000002:0:4101:0:work\nP:1700000090:1:4102:1:work\n' +
+        'S:2:work\r\nS:1:play\nP:1700000002:0:4101:0:zsh:work\nP:1700000090:1:4102:1:/opt/a:b/bash:work\n' +
         'C:1700000099:/dev/pts/3:work\nR:1\nR:4101\nR:junk\n',
     });
 
     expect(snapshot).toEqual({
       clientRows: [{ activity: 1700000099, session: 'work', tty: '/dev/pts/3' }],
       paneRows: [
-        { activity: 1700000002, hasBell: false, isDead: false, pid: 4101, sessionName: 'work' },
-        { activity: 1700000090, hasBell: true, isDead: true, pid: 4102, sessionName: 'work' },
+        { activity: 1700000002, commandName: 'zsh', hasBell: false, isDead: false, pid: 4101, sessionName: 'work' },
+        {
+          activity: 1700000090,
+          commandName: '/opt/a:b/bash',
+          hasBell: true,
+          isDead: true,
+          pid: 4102,
+          sessionName: 'work',
+        },
       ],
       parentPids: [1, 4101],
       sessionRows: [
@@ -85,6 +93,24 @@ describe('tmuxStatusUtil.parse', () => {
   });
 });
 
+describe('tmuxStatusUtil._isProgramInForeground', () => {
+  const toPaneRow = (commandName: string, isDead = false): TmuxStatusPaneRow => {
+    return { activity: 0, commandName, hasBell: false, isDead, pid: 4101, sessionName: 'work' };
+  };
+
+  it('counts a program in the foreground of a live pane, wherever it was started from', () => {
+    expect(tmuxStatusUtil._isProgramInForeground({ paneRow: toPaneRow('opencode') })).toBe(true);
+    expect(tmuxStatusUtil._isProgramInForeground({ paneRow: toPaneRow('/opt/homebrew/bin/htop') })).toBe(true);
+  });
+
+  it('never counts a shell, a login shell, a dead pane or an unknown command', () => {
+    for (const commandName of ['zsh', '-zsh', '/bin/bash', 'sh', 'fish', 'nu', 'pwsh', '']) {
+      expect(tmuxStatusUtil._isProgramInForeground({ paneRow: toPaneRow(commandName) })).toBe(false);
+    }
+    expect(tmuxStatusUtil._isProgramInForeground({ paneRow: toPaneRow('htop', true) })).toBe(false);
+  });
+});
+
 describe('tmuxStatusUtil.toOwnClient', () => {
   it('takes the newest client, since zombie clients from dropped connections come first', () => {
     const own = tmuxStatusUtil.toOwnClient({
@@ -113,10 +139,17 @@ describe('tmuxStatusUtil.toSessionFacts', () => {
           { activity: 3, session: 'play', tty: '/dev/pts/3' },
         ],
         paneRows: [
-          { activity: 1700000040, hasBell: false, isDead: false, pid: 4101, sessionName: 'work' },
-          { activity: 1700000050, hasBell: true, isDead: false, pid: 4102, sessionName: 'work' },
-          { activity: 1700000060, hasBell: false, isDead: true, pid: 4199, sessionName: 'work' },
-          { activity: 1700000020, hasBell: false, isDead: false, pid: 4201, sessionName: 'play' },
+          { activity: 1700000040, commandName: 'zsh', hasBell: false, isDead: false, pid: 4101, sessionName: 'work' },
+          {
+            activity: 1700000050,
+            commandName: 'opencode',
+            hasBell: true,
+            isDead: false,
+            pid: 4102,
+            sessionName: 'work',
+          },
+          { activity: 1700000060, commandName: 'htop', hasBell: false, isDead: true, pid: 4199, sessionName: 'work' },
+          { activity: 1700000020, commandName: '-bash', hasBell: false, isDead: false, pid: 4201, sessionName: 'play' },
         ],
         parentPids: null,
         sessionRows: [
@@ -130,6 +163,7 @@ describe('tmuxStatusUtil.toSessionFacts', () => {
     expect(facts).toEqual([
       {
         hasBell: true,
+        hasForegroundCommand: true,
         isAttachedByApp: true,
         isAttachedElsewhere: true,
         lastOutputAtMs: 1700000060000,
@@ -139,6 +173,7 @@ describe('tmuxStatusUtil.toSessionFacts', () => {
       },
       {
         hasBell: false,
+        hasForegroundCommand: false,
         isAttachedByApp: false,
         isAttachedElsewhere: true,
         lastOutputAtMs: 1700000020000,
@@ -148,6 +183,7 @@ describe('tmuxStatusUtil.toSessionFacts', () => {
       },
       {
         hasBell: false,
+        hasForegroundCommand: false,
         isAttachedByApp: false,
         isAttachedElsewhere: false,
         lastOutputAtMs: 0,

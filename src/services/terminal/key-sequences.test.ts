@@ -75,6 +75,48 @@ describe('keySequences.altPrefixed', () => {
   });
 });
 
+describe('keySequences.shiftMapped', () => {
+  it('upper-cases letters', () => {
+    expect(keySequences.shiftMapped('a')).toBe('A');
+    expect(keySequences.shiftMapped('z')).toBe('Z');
+    expect(keySequences.shiftMapped('A')).toBe('A');
+  });
+
+  it('swaps symbol keys for their shifted symbol', () => {
+    expect(keySequences.shiftMapped('/')).toBe('?');
+    expect(keySequences.shiftMapped('-')).toBe('_');
+    expect(keySequences.shiftMapped('1')).toBe('!');
+    expect(keySequences.shiftMapped('`')).toBe('~');
+  });
+
+  it('leaves characters without a shifted form unchanged', () => {
+    expect(keySequences.shiftMapped('~')).toBe('~');
+    expect(keySequences.shiftMapped(' ')).toBe(' ');
+    expect(keySequences.shiftMapped('\r')).toBe('\r');
+  });
+
+  it('maps tab to back-tab', () => {
+    expect(keySequences.shiftMapped('\t')).toBe('\x1b[Z');
+  });
+
+  it('adds the shift parameter to cursor keys in either cursor mode', () => {
+    expect(keySequences.shiftMapped('\x1b[A')).toBe('\x1b[1;2A');
+    expect(keySequences.shiftMapped('\x1bOA')).toBe('\x1b[1;2A');
+    expect(keySequences.shiftMapped('\x1b[F')).toBe('\x1b[1;2F');
+  });
+
+  it('adds the shift parameter behind the own parameters of tilde and function keys', () => {
+    expect(keySequences.shiftMapped('\x1b[5~')).toBe('\x1b[5;2~');
+    expect(keySequences.shiftMapped('\x1b[15~')).toBe('\x1b[15;2~');
+    expect(keySequences.shiftMapped('\x1bOP')).toBe('\x1b[1;2P');
+  });
+
+  it('leaves sequences it cannot modify unchanged', () => {
+    expect(keySequences.shiftMapped('\x1b')).toBe('\x1b');
+    expect(keySequences.shiftMapped('\x1b[<64;1;1M')).toBe('\x1b[<64;1;1M');
+  });
+});
+
 describe('keySequences.scrollSequence', () => {
   it('returns an empty sequence for zero rows', () => {
     expect(

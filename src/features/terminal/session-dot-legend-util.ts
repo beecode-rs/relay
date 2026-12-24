@@ -1,7 +1,6 @@
 import { constant } from '@/constants/constant';
 import type { SessionDotState } from '@/features/terminal/session-status-dot-util';
 
-const MS_PER_MINUTE = 60 * 1000;
 const MS_PER_SECOND = 1000;
 
 export type SessionDotLegendItem = {
@@ -25,6 +24,7 @@ const toBaseState = (state: Partial<SessionDotState> = {}): SessionDotState => {
     isFinished: false,
     isIdle: false,
     isOpen: false,
+    isRunning: false,
     isWorking: false,
     ...state,
   };
@@ -61,12 +61,15 @@ export const sessionDotLegendUtil = {
   _toDotItems(): SessionDotLegendItem[] {
     const settings = constant.tmux.sessionStatus;
     const workingSeconds = Math.round(settings.workingMs / MS_PER_SECOND);
-    const idleMinutes = Math.round(settings.idleMs / MS_PER_MINUTE);
     const bellSeconds = Math.round(settings.bellPulseMs / MS_PER_SECOND);
 
     return [
-      { key: 'working', label: `Working, output in last ${workingSeconds} s`, state: toBaseState({ isWorking: true }) },
-      { key: 'active', label: 'Active or running, not idle', state: toBaseState() },
+      {
+        key: 'working',
+        label: `Running, output in last ${workingSeconds} s`,
+        state: toBaseState({ isRunning: true, isWorking: true }),
+      },
+      { key: 'active', label: 'Running, no recent output', state: toBaseState({ isRunning: true }) },
       { key: 'finished', label: 'Finished, not opened yet', state: toBaseState({ isFinished: true }) },
       {
         key: 'open',
@@ -74,7 +77,7 @@ export const sessionDotLegendUtil = {
         // The session Relay shows is the one Relay is attached to.
         state: toBaseState({ isAttachedByApp: true, isOpen: true }),
       },
-      { key: 'idle', label: `Idle, no output for ${idleMinutes} min`, state: toBaseState({ isIdle: true }) },
+      { key: 'idle', label: 'Idle, nothing running', state: toBaseState({ isIdle: true }) },
       { key: 'bell', label: `Bell in the last ${bellSeconds} s`, state: toBaseState({ isBellActive: true }) },
     ];
   },

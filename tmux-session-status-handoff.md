@@ -21,6 +21,7 @@ Verified against tmux 3.8a on macOS (local) and tmux 3.6 on Linux (`ai-box.lan`)
 | 8 | Is this a performance hit? | Measured. The status check is cheap, the pulse was not. The pulse was replaced by a timer driven blink. |
 | 9 | This handoff | This document. |
 | 10 | A legend for the ring and dot, place to be chosen | Done as a collapsible bar at the bottom of the session list. See section 4.4. |
+| 11 | Blue and blinking dots on sessions where nothing runs | The fill followed output alone, and a shell redraws its prompt when its pane is focused or resized. Light blue now needs a running process; output only decides whether a running session blinks. Done in both apps. |
 
 ## 2. Signals read from tmux
 
@@ -77,13 +78,15 @@ One parent pid per line, header suppressed. A session is running when any of its
 - Background jobs count as running. A server started with `&` keeps its session "running".
 - The result is cached for 10 s per server. A failed lookup counts as "nothing running" and is retried on the next sample.
 
+The foreground command is a second signal, read in the same `list-panes` run: `#{pane_current_command}`. A live pane whose foreground command is not a shell counts as running. The name is compared against a list of shell names (`sh`, `bash`, `dash`, `zsh`, `fish` and so on) after a leading dash (a login shell) and any directory part are removed. This covers a pane that was started with a command, such as `tmux new-session htop`: that program is the pane's own process, so it is nobody's child and the process tree alone misses it.
+
 ### 2.3 Verified tmux behavior that matters
 
 | Finding | Evidence | Consequence |
 |---|---|---|
 | `session_activity` is not output. It only moves on client attach, key press and resume. | Source, `session_update_activity` call sites, 3.3a to 3.8a | Use `window_activity` for output. |
 | `window_activity` is updated on every pane output. | Source, `input_parse_buffer` | This is the "text changed on screen" signal, on every version checked. |
-| `pane_current_command` reports `bash` while a shell script runs, identical to an idle prompt. | Measured on macOS and on `ai-box` | Do not detect "running" by process name. |
+| `pane_current_command` reports `bash` while a shell script runs, identical to an idle prompt. | Measured on macOS and on `ai-box` | Not sufficient on its own. It is kept as a second signal (section 2.2); the process tree is what finds a script. |
 | A bell is flagged only when the window is not the current window of its session, or the session has no attached clients. | Source, `alerts_check_bell` | A bell in a window that someone is viewing is invisible to this method. |
 | The bell flag appears 1 to 2 s after the ring, on tmux's alert timer. | Measured | Expect the bell status 1 to 3 s late. |
 | The BEL byte is not forwarded to attached clients. | Measured, zero bytes in a captured client stream | Reading the app's own terminal stream cannot detect bells. |
@@ -96,8 +99,8 @@ One parent pid per line, header suppressed. A session is running when any of its
 
 | Name | Default | Meaning |
 |---|---|---|
-| `sessionWorkingMs` | 60000 | Output younger than this means "working" |
-| `sessionIdleMs` | 300000 | No output for this long means "idle" (only when nothing is running) |
+| `sessionWorkingMs` | 60000 | Output younger than this keeps a running session blinking |
+| `sessionIdleMs` | 300000 | No output for this long means "idle" (only when nothing is running, which in practice empties the dot of the open session) |
 | `sessionBellPulseMs` | 15000 | How long the bell status lasts |
 | minimum working time | 2000 ms, constant | A session must work at least this long to be marked finished later |
 | process tree sample | 10000 ms, constant | How often `ps` runs per server |
@@ -105,7 +108,7 @@ One parent pid per line, header suppressed. A session is running when any of its
 
 ### 3.2 Facts and derived statuses
 
-Facts read from tmux (per session): `name`, `windows`, `lastOutputAtMs`, `hasBell`, `panePids`, `isAttachedByApp`, `isAttachedElsewhere`.
+Facts read from tmux (per session): `name`, `windows`, `lastOutputAtMs`, `hasBell`, `panePids`, `hasForegroundCommand`, `isAttachedByApp`, `isAttachedElsewhere`.
 
 Statuses derived on the client side: `isWorking`, `isRunning`, `isIdle`, `isBellActive`, `isFinished`.
 
@@ -115,9 +118,9 @@ Memory kept per session, on the client, between polls:
 |---|---|
 | `outputReportedAtMs` | The `lastOutputAtMs` seen on the previous poll |
 | `outputChangedAtMs` | Local time when the output was last seen to change |
-| `workingSinceAtMs` | Start of the current working period |
+| `workingSinceAtMs` | Start of the current period of recent output |
 | `hasBell`, `bellAtMs` | Previous bell flag and the local time of the rising edge |
-| `isWorking`, `isFinished` | Previous values |
+| `hasRecentOutput`, `isRunning`, `isOpen`, `isFinished` | Previous values |
 
 ### 3.3 Rules, evaluated on every poll
 
@@ -126,8 +129,9 @@ outputChangedAtMs =
     previous.outputChangedAtMs            if previous.outputReportedAtMs == lastOutputAtMs
     min(now, lastOutputAtMs)              otherwise
 
-isWorking  = now - outputChangedAtMs < workingMs
-isRunning  = panePids contains a pid that has a child process
+hasRecentOutput = now - outputChangedAtMs < workingMs
+isRunning  = hasForegroundCommand || panePids contains a pid that has a child process
+isWorking  = isRunning && hasRecentOutput
 isIdle     = !isRunning && now - outputChangedAtMs >= idleMs
 
 bellAtMs   =
@@ -137,17 +141,21 @@ bellAtMs   =
 isBellActive = bellAtMs is defined && now - bellAtMs < bellPulseMs
 
 workingSinceAtMs =
-    undefined                          if !isWorking
-    previous.workingSinceAtMs          if previous.isWorking
+    undefined                          if !hasRecentOutput
+    previous.workingSinceAtMs          if previous.hasRecentOutput
     outputChangedAtMs                  otherwise
 
 isFinished =
     false                              if the session is open or isWorking
-    previous.isFinished                if previous.isWorking is false
-    outputChangedAtMs - previous.workingSinceAtMs >= 2000   otherwise (working went quiet)
+    previous.isFinished                if no process was seen on either poll (output alone, a redrawn prompt)
+    previous.isFinished                if nothing was printed on either poll
+    true                               if the process ended after a quiet poll and printed since, and the session was not open on that poll
+    outputChangedAtMs - previous.workingSinceAtMs >= 2000   otherwise (worked, then went quiet or the process stopped)
 ```
 
 Notes:
+
+- **Output is not work.** A shell redraws its prompt when its pane is focused or resized, which moves `window_activity`. `isWorking` and the finished mark therefore need a process (section 2.2), and the finished mark shows as soon as that process stops.
 
 - **Clock skew.** The output time is only compared with the previous poll, never with the phone's clock, except through `min(now, reported)` on the first sample. A server clock that runs ahead cannot hold a session awake or put it to sleep.
 - **First look.** A bell or a finish that happened before the first poll is never reported. There is nothing to show a pulse for.
@@ -161,11 +169,11 @@ Notes:
 | Attached by app | A client of this app is attached to the session |
 | Attached elsewhere | Another terminal is attached to the session |
 | Open | The session this app is displaying right now |
-| Working | Something was printed within the working window |
-| Running | The pane's shell has a child process |
+| Working | Something runs in the session and it printed within the working window |
+| Running | A program is in the foreground of a pane, or the pane's shell has a child process |
 | Idle | Nothing running and no output for the idle timeout |
-| Active | Output within the idle timeout, but not working. Sessions at a prompt sit here for up to 5 minutes after their last output. |
-| Finished | Worked for at least 2 s, then went quiet, and has not been opened since. It survives the idle timeout and clears when the session is opened or works again. |
+| Active | Running, but not working: nothing printed within the working window. A session at a prompt is never active, whatever it printed lately. |
+| Finished | Something ran, it worked for at least 2 s, then went quiet or the process stopped, and the session has not been opened since. It survives the idle timeout and clears when the session is opened or works again. |
 | Bell active | A bell was flagged within the bell pulse time |
 
 ## 4. Rendering
@@ -181,7 +189,8 @@ The ring and the fill are independent. Evaluate the fill top to bottom and stop 
 | 3 | Finished and not open | Yellow, steady |
 | 4 | Idle | Empty |
 | 5 | Open | Green |
-| 6 | Otherwise | Light blue, steady |
+| 6 | Running | Light blue, steady |
+| 7 | Otherwise | Empty |
 
 | Ring condition | Ring |
 |---|---|
@@ -218,7 +227,7 @@ Each dot has a hover text with its states, for example "attached in this app, wo
 - A one-line "Dot legend" bar sits at the bottom of the session list, collapsed by default. A click expands the legend above it and pushes the session list up, a second click hides it.
 - Two groups, each row a sample dot drawn with the real dot styles plus a label.
 - Ring: attached in this app, attached elsewhere, attached here and elsewhere, not attached.
-- Dot: working, active or running, finished, the session you have open, idle, bell. The labels use the current settings values, for example "Idle, no output for 5 min".
+- Dot: running with recent output (working), running without recent output, finished, the session you have open, idle, bell. The labels use the current settings values, for example "Running, output in last 60 s".
 - The blinking samples are drawn in their bright phase and do not blink themselves, so the legend costs nothing.
 - It never takes more than 70% of the list height and scrolls internally in a short window.
 - Every dot also has a hover text with its own states, for example "attached in this app, working".
@@ -314,5 +323,7 @@ Differences to account for:
 - A second bell does not re-trigger while the first flag is still set.
 - A command that runs 2 s or more in another terminal also marks its session finished until it is opened here.
 - A session with a background job counts as running and never goes idle.
+- A job that starts and ends between two process samples and shows only its interpreter in the foreground, a shell script, is never seen running. Its session is not marked finished.
+- A shell that is not in the list of shell names reads as a program, so its sessions stay light blue.
 - The 2 s minimum working time and the 10 s process sample are constants, not settings.
 - Not built: a system notification when a session finishes, and a more visible ring for the idle state.

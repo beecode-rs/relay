@@ -48,8 +48,10 @@ The detail behind the [README](../../README.md) feature list — settings, edge 
 <img src="../screenshots/select-text-functionality.png" height="480" alt="Selecting text in the terminal" />
 
 - Interactive `xterm-256color` PTY shell, with a 256-color palette and fallback glyphs for symbols the bundled font lacks.
-- Extra keys row with three layers: ESC/TAB/CTRL/ALT/arrows and more, an F1–F12 layer, and a select layer.
-- Long-press CTRL or ALT to lock the modifier for repeated chords.
+- Extra keys row with three layers: the special layer (ESC, `~`, `/`, `-`, TAB, SHIFT, CTRL, ALT, HOME, END, PGUP, PGDN and the four arrows), a function key layer (F1 to F12), and a select layer.
+- Tap SHIFT, CTRL or ALT to arm it for the next key only. Long-press it to make it sticky: it stays armed for every key until you tap it again, and its key carries a small dot in the corner for as long as it is sticky, whether or not the key is being pressed.
+- SHIFT upper-cases typed letters and swaps symbol keys to their shifted symbol (`/` sends `?`, `-` sends `_`). SHIFT with TAB sends back-tab, and with an arrow, home, end or function key sends the shifted form of that key.
+- Hold an arrow key to repeat it: the key goes out as soon as you touch it, then repeats until you lift your finger.
 - Hidden-keyboard input — terminal input goes through a hidden input field, so keystrokes reach the remote shell directly.
 - Live PTY resize, with the terminal padded above the keyboard.
 - Adjustable font size: pinch to zoom, or pick a size in settings.
@@ -70,8 +72,8 @@ The detail behind the [README](../../README.md) feature list — settings, edge 
 - Selecting an instance row detaches tmux and drops you into the server's raw shell.
 - Every session row has a status dot, refreshed every 2 seconds for each connected server while the app is in the foreground:
   - **Ring** (who is attached): green when Relay is attached, orange when another terminal is, half green and half orange for both, grey for nobody.
-  - **Fill** (what it is doing), first match wins: blinking orange after a bell (15 s), blinking light blue while output is younger than 60 s, yellow when it worked for at least 2 s and then went quiet and you have not opened it since, empty when idle (nothing running and no output for 5 minutes), green for the session you are looking at, steady light blue otherwise.
-  - "Running" means the pane's shell has a child process (sampled with `ps` every 10 s); a running session never goes idle, background jobs included.
+  - **Fill** (what it is doing), first match wins: blinking orange after a bell (15 s), blinking light blue while something runs in the session and output is younger than 60 s, yellow when something ran for at least 2 s and then went quiet or stopped and you have not opened the session since, green for the session you are looking at, steady light blue while something runs in it without printing, empty otherwise. The green dot also empties after 5 minutes without output and with nothing running.
+  - "Running" means a program is in the foreground of one of the session's panes, or the shell of a pane has a child process (sampled with `ps` every 10 s); background jobs are included. Output alone never turns the dot blue: a shell redraws its prompt when its pane is focused or resized.
   - tmux only flags a bell in a window nobody is viewing, and the flag shows up 1 to 3 s late. A second bell does not re-trigger until the window is selected.
   - The dots stay steady when the system asks for reduced motion.
 - A **Dot legend** row sits under the session list, collapsed to one line. Tapping it expands the ring and fill meanings above, each with a sample dot, and tapping again hides it.

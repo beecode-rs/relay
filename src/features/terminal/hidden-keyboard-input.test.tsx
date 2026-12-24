@@ -117,6 +117,21 @@ describe('HiddenKeyboardInput', () => {
     expect(onModifierUsed).toHaveBeenCalledTimes(1);
   });
 
+  it('applies an armed shift modifier to the first typed character and disarms', async () => {
+    const { onModifierUsed, onWrite } = await renderInput({ armedModifier: 'shift' });
+    await fireEvent.changeText(input(), `${constant.keyboard.sentinel}cd`);
+    expect(onWrite).toHaveBeenLastCalledWith('Cd');
+    expect(onModifierUsed).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps shifting every keystroke while shift stays armed', async () => {
+    const { onWrite } = await renderInput({ armedModifier: 'shift' });
+    await fireEvent.changeText(input(), `${constant.keyboard.sentinel}h`);
+    await fireEvent.changeText(input(), `${constant.keyboard.sentinel}i`);
+    await fireEvent.changeText(input(), `${constant.keyboard.sentinel}!`);
+    expect(onWrite.mock.calls).toEqual([['H'], ['I'], ['!']]);
+  });
+
   it('does not consume the modifier on pure backspace events', async () => {
     const { onModifierUsed, onWrite } = await renderInput({ armedModifier: 'ctrl' });
     await fireEvent.changeText(input(), '');
