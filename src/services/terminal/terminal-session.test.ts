@@ -7,6 +7,7 @@ import { TerminalSession } from '@/services/terminal/terminal-session';
 import type { TerminalSessionState, TerminalSessionStatus } from '@/services/terminal/terminal-session';
 import { tmuxAttachUtil } from '@/services/terminal/tmux-attach';
 import { tmuxCheckUtil } from '@/services/terminal/tmux-check';
+import { tmuxClientUtil } from '@/services/terminal/tmux-client';
 import { tmuxLocateUtil } from '@/services/terminal/tmux-locate';
 import { tmuxStatusUtil } from '@/services/terminal/tmux-status';
 import type { SshConnectOptions } from '@/services/terminal/ssh-terminal-types';
@@ -60,6 +61,47 @@ const waitForEmulatorWrites = async (): Promise<void> => {
 const startWithTmuxAttached = async (harness: TestHarness): Promise<void> => {
   harness.bridge.queueExecResult({ exitCode: 0, stderr: '', stdout: 'tmux=present\nuid=1000\n' });
   await harness.session.start(profile);
+  await waitForEmulatorWrites();
+};
+
+const TMUX_PRESENT = 'tmux=present\nuid=1000\n';
+
+// A server whose process table names the terminal of this app's interactive
+// shell (300) as pts/7: the exec that asks (510) hangs, like that shell,
+// under the connection's own sshd (801). A desktop terminal (900) on pts/9
+// hangs under init.
+const OWN_TTY_TABLE = 'self=510\nR:510 500 ?\nR:500 801 ?\nR:300 801 pts/7\nR:900 1 pts/9\n';
+
+const startWithOwnTty = async (harness: TestHarness): Promise<void> => {
+  harness.bridge.queueOwnTtyResult({ exitCode: 0, stderr: '', stdout: OWN_TTY_TABLE });
+  await startWithTmuxAttached(harness);
+};
+
+// A harness with a hand-set clock, for what depends on time passing.
+type TimedHarness = {
+  bridge: MockSshBridge;
+  clock: { nowMs: number };
+  session: TerminalSession;
+};
+
+const createTimedHarness = (nowMs: number): TimedHarness => {
+  const clock = { nowMs };
+  const bridge = createMockSshBridge();
+  const session = new TerminalSession({
+    port: bridge,
+    createEmulator: createTerminalEmulator,
+    now: () => {
+      return clock.nowMs;
+    },
+  });
+
+  return { bridge, clock, session };
+};
+
+const startTimedWithOwnTty = async (harness: TimedHarness, shouldAttachTmux = true): Promise<void> => {
+  harness.bridge.queueExecResult({ exitCode: 0, stderr: '', stdout: TMUX_PRESENT });
+  harness.bridge.queueOwnTtyResult({ exitCode: 0, stderr: '', stdout: OWN_TTY_TABLE });
+  await harness.session.start(profile, { shouldAttachTmux });
   await waitForEmulatorWrites();
 };
 
@@ -465,6 +507,58 @@ describe('TerminalSession tmux check', () => {
     await waitForEmulatorWrites();
     expect(session.currentState).toEqual({ status: 'connected' });
     expect(bridge.execCalls).toHaveLength(2);
+    // The superseded connection's setup stops at its stale probe.
+    expect(bridge.ownTtyCalls).toHaveLength(1);
+  });
+
+  it('looks the terminal of the own shell up once per connection, over the exec channel', async () => {
+    const harness = createHarness();
+    const { bridge, session } = harness;
+
+    await startWithOwnTty(harness);
+
+    expect(bridge.ownTtyCalls).toEqual([tmuxClientUtil.toOwnTtyScript()]);
+    expect(bridge.execCalls).toEqual([tmuxCheckUtil.probeScript]);
+    expect(bridge.loginShellCalls).toEqual([]);
+    expect(session.isRemoteScrollEnabled).toBe(true);
+  });
+
+  it('looks the terminal of the own shell up on a raw shell too', async () => {
+    const { bridge, session } = createHarness();
+    bridge.queueExecResult({ exitCode: 0, stderr: '', stdout: TMUX_PRESENT });
+    bridge.queueOwnTtyResult({ exitCode: 0, stderr: '', stdout: OWN_TTY_TABLE });
+    await session.start(profile, { shouldAttachTmux: false });
+    await waitForEmulatorWrites();
+
+    expect(bridge.ownTtyCalls).toEqual([tmuxClientUtil.toOwnTtyScript()]);
+    expect(session.isRemoteScrollEnabled).toBe(false);
+  });
+
+  it('looks the terminal of the own shell up again on a reconnect', async () => {
+    const harness = createHarness();
+    const { bridge, session } = harness;
+    await startWithOwnTty(harness);
+    bridge.emitClosed('eof');
+    bridge.queueOwnTtyResult({ exitCode: 0, stderr: '', stdout: OWN_TTY_TABLE });
+    await startWithTmuxAttached(harness);
+
+    expect(bridge.ownTtyCalls).toEqual([tmuxClientUtil.toOwnTtyScript(), tmuxClientUtil.toOwnTtyScript()]);
+    expect(session.isRemoteScrollEnabled).toBe(true);
+  });
+
+  it('carries on with the newest client rule when the lookup names no terminal', async () => {
+    const harness = createHarness();
+    const { bridge, session } = harness;
+    bridge.queueOwnTtyResult({ exitCode: 0, stderr: '', stdout: '' });
+    await startWithTmuxAttached(harness);
+    const writtenAfterStart = bridge.written.length;
+    bridge.queueExecResult({ exitCode: 0, stderr: '', stdout: 'tmux-focus=switched\n' });
+
+    const wasFocused = await session.focusTmuxSession({ sessionName: 'work' });
+
+    expect(wasFocused).toBe(true);
+    expect(bridge.execCalls).toContain(tmuxAttachUtil.toFocusScript({ sessionName: 'work' }));
+    expect(bridge.written.slice(writtenAfterStart)).toEqual([]);
   });
 
   it('probes again on reconnect', async () => {
@@ -492,6 +586,32 @@ describe('TerminalSession tmux check', () => {
     });
     expect(bridge.loginShellCalls).toEqual([tmuxCheckUtil.loginListScript]);
     expect(bridge.execCalls[1]).toBe(tmuxCheckUtil.readListScript);
+  });
+
+  it("reads the current session off the client on the shell's own terminal, not the newest client", async () => {
+    const harness = createHarness();
+    const { bridge, session } = harness;
+    await startWithOwnTty(harness);
+    bridge.queueExecResult({
+      exitCode: 0,
+      stderr: '',
+      stdout: 'ts=work\nts=side\nrc=0\ncs=work\ncs=side\nct=/dev/pts/7:work\nct=/dev/pts/9:side\n',
+    });
+
+    const result = await session.listTmuxSessions();
+
+    expect(result).toEqual({ kind: 'sessions', currentSessionName: 'work', sessionNames: ['work', 'side'] });
+  });
+
+  it("reports no current session while no client sits on the shell's own terminal, whatever the newest shows", async () => {
+    const harness = createHarness();
+    const { bridge, session } = harness;
+    await startWithOwnTty(harness);
+    bridge.queueExecResult({ exitCode: 0, stderr: '', stdout: 'ts=work\nrc=0\ncs=work\nct=/dev/pts/9:work\n' });
+
+    const result = await session.listTmuxSessions();
+
+    expect(result).toEqual({ kind: 'sessions', currentSessionName: null, sessionNames: ['work'] });
   });
 
   it('reports no current session while the shell is detached, whatever other clients show', async () => {
@@ -737,6 +857,36 @@ describe('TerminalSession.focusTmuxSession', () => {
     expect(bridge.written.slice(writtenAfterStart)).toEqual([]);
   });
 
+  it("switches the client on the shell's own terminal and no other, whoever attached after it", async () => {
+    const harness = createHarness();
+    const { bridge, session } = harness;
+    await startWithOwnTty(harness);
+    const writtenAfterStart = bridge.written.length;
+    bridge.queueExecResult({ exitCode: 0, stderr: '', stdout: 'tmux-focus=switched\n' });
+
+    const wasFocused = await session.focusTmuxSession({ sessionName: 'work' });
+
+    expect(wasFocused).toBe(true);
+    expect(bridge.execCalls).toContain(tmuxAttachUtil.toFocusScript({ sessionName: 'work', tty: 'pts/7' }));
+    expect(bridge.written.slice(writtenAfterStart)).toEqual([]);
+  });
+
+  it("attaches in the shell when no client sits on the shell's own terminal, whatever other client does", async () => {
+    const harness = createHarness();
+    const { bridge, session } = harness;
+    await startWithOwnTty(harness);
+    const writtenAfterStart = bridge.written.length;
+    bridge.queueExecResult({ exitCode: 0, stderr: '', stdout: 'tmux-focus=detached\n' });
+
+    const wasFocused = await session.focusTmuxSession({ sessionName: 'work' });
+
+    expect(wasFocused).toBe(true);
+    expect(bridge.execCalls).toContain(tmuxAttachUtil.toFocusScript({ sessionName: 'work', tty: 'pts/7' }));
+    expect(bridge.written.slice(writtenAfterStart)).toEqual([
+      ` ${tmuxAttachUtil.toAttachSessionCommand({ sessionName: 'work' })}\r`,
+    ]);
+  });
+
   it('writes an attach command into the terminal when no client is attached', async () => {
     const harness = createHarness();
     const { bridge, session } = harness;
@@ -884,6 +1034,47 @@ describe('TerminalSession.detachTmuxSession', () => {
     expect(wasDetached).toBe(true);
     expect(bridge.execCalls).toContain(tmuxAttachUtil.toDetachScript());
     expect(bridge.written.slice(writtenAfterStart)).toEqual([]);
+  });
+
+  it("detaches the client on the shell's own terminal and no other", async () => {
+    const harness = createHarness();
+    const { bridge, session } = harness;
+    await startWithOwnTty(harness);
+    const writtenAfterStart = bridge.written.length;
+    bridge.queueExecResult({ exitCode: 0, stderr: '', stdout: 'tmux-detach=detached\n' });
+
+    const wasDetached = await session.detachTmuxSession();
+
+    expect(wasDetached).toBe(true);
+    expect(bridge.execCalls).toContain(tmuxAttachUtil.toDetachScript({ tty: 'pts/7' }));
+    expect(bridge.written.slice(writtenAfterStart)).toEqual([]);
+    expect(session.isRemoteScrollEnabled).toBe(false);
+  });
+
+  it("keeps the shell for attached while a just-typed attach may still be starting", async () => {
+    const harness = createTimedHarness(1_700_000_000_000);
+    const { bridge, session } = harness;
+    await startTimedWithOwnTty(harness);
+    bridge.queueExecResult({ exitCode: 0, stderr: '', stdout: 'tmux-detach=none\n' });
+
+    const wasDetached = await session.detachTmuxSession();
+
+    expect(wasDetached).toBe(true);
+    expect(session.isRemoteScrollEnabled).toBe(true);
+  });
+
+  it("takes the shell for detached once its terminal holds no client and no attach is starting", async () => {
+    const harness = createTimedHarness(1_700_000_000_000);
+    const { bridge, clock, session } = harness;
+    await startTimedWithOwnTty(harness);
+    clock.nowMs += constant.tmux.ownClient.attachGraceMs;
+    bridge.queueExecResult({ exitCode: 0, stderr: '', stdout: 'tmux-detach=none\n' });
+
+    const wasDetached = await session.detachTmuxSession();
+
+    expect(wasDetached).toBe(true);
+    expect(bridge.execCalls).toContain(tmuxAttachUtil.toDetachScript({ tty: 'pts/7' }));
+    expect(session.isRemoteScrollEnabled).toBe(false);
   });
 
   it('treats a missing client as success without writing', async () => {
@@ -1309,6 +1500,50 @@ describe('TerminalSession.pollTmuxSessionStatuses', () => {
     expect(statuses?.[0]?.isAttachedElsewhere).toBe(true);
   });
 
+  it("keeps taking the shell for attached while a just-typed attach may still be starting", async () => {
+    const { bridge, session } = createClockHarness(1_700_000_000_000);
+    bridge.queueExecResult({ exitCode: 0, stderr: '', stdout: 'tmux=present\nuid=1000\n' });
+    bridge.queueOwnTtyResult({ exitCode: 0, stderr: '', stdout: OWN_TTY_TABLE });
+    await session.start(profile);
+    await waitForEmulatorWrites();
+    bridge.queueExecResult({ exitCode: 0, stderr: '', stdout: 'S:1:work\nS:1:play\nC:5:/dev/pts/9:play\n' });
+
+    const statuses = await session.pollTmuxSessionStatuses({ isDisplayed: true });
+
+    expect(session.isRemoteScrollEnabled).toBe(true);
+    expect(statuses?.[0]?.isAttachedByApp).toBe(false);
+  });
+
+  it("stops taking the shell for attached once its terminal holds no client and no attach is starting", async () => {
+    const { bridge, clock, session } = createClockHarness(1_700_000_000_000);
+    bridge.queueExecResult({ exitCode: 0, stderr: '', stdout: 'tmux=present\nuid=1000\n' });
+    bridge.queueOwnTtyResult({ exitCode: 0, stderr: '', stdout: OWN_TTY_TABLE });
+    await session.start(profile);
+    await waitForEmulatorWrites();
+    clock.nowMs += constant.tmux.ownClient.attachGraceMs;
+    bridge.queueExecResult({ exitCode: 0, stderr: '', stdout: 'S:1:work\nS:1:play\nC:5:/dev/pts/9:play\n' });
+
+    await session.pollTmuxSessionStatuses({ isDisplayed: true });
+
+    expect(session.isRemoteScrollEnabled).toBe(false);
+  });
+
+  it("takes a raw shell for attached once a client shows on its own terminal", async () => {
+    const { bridge, session } = createClockHarness(1_700_000_000_000);
+    bridge.queueExecResult({ exitCode: 0, stderr: '', stdout: 'tmux=present\nuid=1000\n' });
+    bridge.queueOwnTtyResult({ exitCode: 0, stderr: '', stdout: OWN_TTY_TABLE });
+    await session.start(profile, { shouldAttachTmux: false });
+    await waitForEmulatorWrites();
+    expect(session.isRemoteScrollEnabled).toBe(false);
+    bridge.queueExecResult({ exitCode: 0, stderr: '', stdout: STATUS_STDOUT });
+
+    const statuses = await session.pollTmuxSessionStatuses({ isDisplayed: true });
+
+    expect(session.isRemoteScrollEnabled).toBe(true);
+    expect(statuses?.[0]?.isAttachedByApp).toBe(true);
+    expect(statuses?.[1]?.isAttachedElsewhere).toBe(true);
+  });
+
   it('marks nothing open on a server whose terminal is not displayed', async () => {
     const { bridge, session } = createClockHarness(1_700_000_000_000);
     bridge.queueExecResult({ exitCode: 0, stderr: '', stdout: 'tmux=present\nuid=1000\n' });
@@ -1557,6 +1792,18 @@ describe('TerminalSession.readTmuxSessions', () => {
     expect(result).toEqual({ kind: 'sessions', currentSessionName: 'work', sessionNames: ['work', 'play'] });
     expect(bridge.execCalls.slice(1)).toEqual([tmuxStatusUtil.toStatusScript({ isProcessTreeIncluded: false })]);
     expect(bridge.loginShellCalls).toEqual([]);
+  });
+
+  it("names the session of the client on the shell's own terminal, not the newest client's", async () => {
+    const harness = createHarness();
+    const { bridge, session } = harness;
+    bridge.queueOwnTtyResult({ exitCode: 0, stderr: '', stdout: OWN_TTY_TABLE.replace('pts/7', 'pts/2') });
+    await startWithTmuxAttached(harness);
+    bridge.queueExecResult({ exitCode: 0, stderr: '', stdout: STDOUT });
+
+    const result = await session.readTmuxSessions();
+
+    expect(result).toEqual({ kind: 'sessions', currentSessionName: 'play', sessionNames: ['work', 'play'] });
   });
 
   it('returns null while the attached client is not listed yet', async () => {

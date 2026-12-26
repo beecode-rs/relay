@@ -86,6 +86,15 @@ export const constant = {
       // up, so a process table that loops cannot keep the walk running.
       maxParentHops: 12,
     },
+    ownClient: {
+      // A typed attach takes a moment before tmux lists its client; a status
+      // poll inside this window must not take the missing client for a shell
+      // that left tmux.
+      attachGraceMs: 5000,
+      // Parent hops followed upwards before an ancestry is given up, so a
+      // process table that loops cannot keep the walk running.
+      maxParentHops: 12,
+    },
     // Exec channels run a non-interactive shell whose PATH often lacks user-installed
     // tmux (Linuxbrew, Homebrew), so a bare `tmux` resolves to an older system build
     // that cannot talk to the running server ("server exited unexpectedly"). Login

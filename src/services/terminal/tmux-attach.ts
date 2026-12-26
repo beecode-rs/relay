@@ -1,4 +1,5 @@
 import { constant } from '@/constants/constant';
+import { tmuxClientUtil } from '@/services/terminal/tmux-client';
 
 const SAFE_WORD_PATTERN = /^[A-Za-z0-9_@%+=,.:-]+$/;
 const DEFAULT_SESSION_NAME_PATTERN = /^s-(\d+)$/;
@@ -13,6 +14,11 @@ const SCROLL_LIVE_MARKER = 'tmux-scroll=live';
 const SCROLL_NONE_MARKER = 'tmux-scroll=none';
 const CAPTURE_MARKER_PREFIX = 'tmux-capture=';
 const CAPTURE_GEOMETRY_PATTERN = /^(\d+) (\d+) (\d+) (\d+)(?: (\d+))?$/;
+// A control-mode client (tmux -C, as Tmux Companion and iTerm2 keep on a
+// session) has no terminal, so its "<tty> <session>" row starts with the
+// space behind the empty tty. It is nobody's screen, and never this shell's,
+// which always has a terminal, so the newest-client fallback skips it.
+const NO_TERMINAL_CLIENT_FILTER = 'grep -v "^ "';
 
 // One capture-pane run for the newest client's active pane: `lines` starts
 // `historyRowCount` rows above the live pane top and ends at its bottom row;
@@ -53,12 +59,16 @@ export const tmuxAttachUtil = {
     return tmuxAttachUtil._toExecScript(`tmux new-session -d -s ${target}${startDirClause}`);
   },
 
-  toFocusScript(params: { sessionName: string }): string {
+  // tty: the terminal of this app's own shell, when the server named it. The
+  // switch then goes to the client on that terminal and to no other; without
+  // it the switch goes to the newest client (see _toClientScript).
+  toFocusScript(params: { sessionName: string; tty?: string | null }): string {
     const name = tmuxAttachUtil._toShellWordForShC(params.sessionName);
 
     return `relay_tmux_name=${name} ${tmuxAttachUtil._toClientScript({
       attachedCommand: `tmux switch-client -c "$relay_tmux_tty" -t "$relay_tmux_name" >/dev/null 2>&1 && echo ${FOCUS_SWITCHED_MARKER}`,
       detachedCommand: `echo ${FOCUS_DETACHED_MARKER}`,
+      tty: params.tty ?? null,
     })}`;
   },
 
@@ -74,10 +84,11 @@ export const tmuxAttachUtil = {
     return { kind: 'unknown' };
   },
 
-  toDetachScript(): string {
+  toDetachScript(params: { tty?: string | null } = {}): string {
     return tmuxAttachUtil._toClientScript({
       attachedCommand: `tmux detach-client -t "$relay_tmux_tty" >/dev/null 2>&1 && echo ${DETACH_DETACHED_MARKER}`,
       detachedCommand: `echo ${DETACH_NONE_MARKER}`,
+      tty: params.tty ?? null,
     });
   },
 
@@ -93,14 +104,14 @@ export const tmuxAttachUtil = {
     return { kind: 'unknown' };
   },
 
-  toScrollScript(params: { rows: number }): string {
+  toScrollScript(params: { rows: number; tty?: string | null }): string {
     const count = Math.abs(params.rows);
     const scrollCommands =
       params.rows < 0
         ? `if [ "$(tmux display-message -p -t "$relay_tmux_session" "#{pane_in_mode}" 2>/dev/null)" != "1" ]; then tmux copy-mode -e -t "$relay_tmux_session" >/dev/null 2>&1; fi; tmux send-keys -t "$relay_tmux_session" -X -N ${count} scroll-up >/dev/null 2>&1; echo ${SCROLL_SCROLLED_MARKER}`
         : `if [ "$(tmux display-message -p -t "$relay_tmux_session" "#{pane_in_mode}" 2>/dev/null)" = "1" ]; then tmux send-keys -t "$relay_tmux_session" -X -N ${count} scroll-down >/dev/null 2>&1; echo ${SCROLL_SCROLLED_MARKER}; else echo ${SCROLL_LIVE_MARKER}; fi`;
 
-    return `sh -c '${constant.tmux.pathPrelude} relay_tmux_line=$(tmux list-clients -F "#{client_tty} #{client_session}" 2>/dev/null | tail -n 1); relay_tmux_session=$(printf "%s\\n" "$relay_tmux_line" | cut -d" " -f2); if [ -n "$relay_tmux_session" ]; then ${scrollCommands}; else echo ${SCROLL_NONE_MARKER}; fi'`;
+    return `sh -c '${constant.tmux.pathPrelude} ${tmuxAttachUtil._toClientLineLookup(params.tty ?? null)} relay_tmux_session=$(printf "%s\\n" "$relay_tmux_line" | cut -d" " -f2); if [ -n "$relay_tmux_session" ]; then ${scrollCommands}; else echo ${SCROLL_NONE_MARKER}; fi'`;
   },
 
   toScrollOutcome(params: { stdout: string }): TmuxScrollOutcome {
@@ -115,15 +126,15 @@ export const tmuxAttachUtil = {
     return { kind: 'none' };
   },
 
-  // Captures the newest client's active pane with its SGR codes (-e), from
+  // Captures the own client's active pane with its SGR codes (-e), from
   // `historyRows` above the copy-mode window down to the live bottom row. The
   // geometry line comes first so the parser can place the window; an empty
   // scroll_position means the pane is not in copy-mode.
-  toCaptureScript(params: { historyRows: number }): string {
+  toCaptureScript(params: { historyRows: number; tty?: string | null }): string {
     const historyRows = Math.max(0, Math.floor(params.historyRows));
     const captureCommands = `relay_tmux_geometry=$(tmux display-message -p -t "$relay_tmux_session" "#{pane_id} #{pane_top} #{pane_left} #{pane_width} #{pane_height} #{scroll_position}" 2>/dev/null); set -- $relay_tmux_geometry; if [ -n "$5" ]; then echo ${CAPTURE_MARKER_PREFIX}$2 $3 $4 $5 $6; tmux capture-pane -p -e -t "$1" -S -$((\${6:-0} + ${historyRows})) 2>/dev/null; fi`;
 
-    return `sh -c '${constant.tmux.pathPrelude} relay_tmux_line=$(tmux list-clients -F "#{client_tty} #{client_session}" 2>/dev/null | tail -n 1); relay_tmux_session=$(printf "%s\\n" "$relay_tmux_line" | cut -d" " -f2); if [ -n "$relay_tmux_session" ]; then ${captureCommands}; fi'`;
+    return `sh -c '${constant.tmux.pathPrelude} ${tmuxAttachUtil._toClientLineLookup(params.tty ?? null)} relay_tmux_session=$(printf "%s\\n" "$relay_tmux_line" | cut -d" " -f2); if [ -n "$relay_tmux_session" ]; then ${captureCommands}; fi'`;
   },
 
   toCaptureOutcome(params: { stdout: string }): TmuxPaneCapture | null {
@@ -243,12 +254,43 @@ export const tmuxAttachUtil = {
     return `${familyPrefix}${String(nextNumber).padStart(minWidth, '0')}`;
   },
 
-  // Dropped mobile connections leave zombie tmux clients behind (sshd holds the
-  // PTY while the dead socket lingers), and list-clients returns them in
-  // creation order - oldest first. The live client is always the newest one,
-  // so client scripts must select the last one, never the first.
-  _toClientScript(params: { attachedCommand: string; detachedCommand: string }): string {
-    return `sh -c '${constant.tmux.pathPrelude} relay_tmux_tty=$(tmux list-clients -F "#{client_tty} #{client_session}" 2>/dev/null | tail -n 1 | cut -d" " -f1); if [ -n "$relay_tmux_tty" ]; then ${params.attachedCommand}; else ${params.detachedCommand}; fi'`;
+  // Runs one command on this shell's tmux client and another when the shell
+  // has none, with the client's tty in $relay_tmux_tty. Dropped mobile
+  // connections leave zombie tmux clients behind (sshd holds the PTY while
+  // the dead socket lingers), so the client is never simply the first one.
+  // With the shell's own tty it is the client on that terminal, whoever else
+  // is attached: a terminal on another device or the web build that attached
+  // after this one would otherwise take every switch, and this screen would
+  // stay on its session until the app restarted. Without the tty (a server
+  // whose ps cannot name it) it is the newest client with a terminal, this
+  // shell's only while nothing attached after it; list-clients returns them
+  // oldest first, and a control-mode client is skipped (see
+  // NO_TERMINAL_CLIENT_FILTER).
+  _toClientScript(params: { attachedCommand: string; detachedCommand: string; tty: string | null }): string {
+    return `sh -c '${constant.tmux.pathPrelude} ${tmuxAttachUtil._toClientTtyLookup(params.tty)}; if [ -n "$relay_tmux_tty" ]; then ${params.attachedCommand}; else ${params.detachedCommand}; fi'`;
+  },
+
+  // Fills $relay_tmux_tty with the path tmux reports for this shell's client,
+  // or with nothing when the shell has none. tmux names a client terminal by
+  // its path and both spellings are matched.
+  _toClientTtyLookup(tty: string | null): string {
+    if (tty === null) {
+      return `relay_tmux_tty=$(tmux list-clients -F "#{client_tty} #{client_session}" 2>/dev/null | ${NO_TERMINAL_CLIENT_FILTER} | tail -n 1 | cut -d" " -f1)`;
+    }
+    const path = tmuxClientUtil.toTtyPath(tty);
+
+    return `relay_tmux_tty=$(tmux list-clients -F "#{client_tty}" 2>/dev/null | grep -x -e "${path}" -e "${tty}")`;
+  },
+
+  // Fills $relay_tmux_line with the "<tty> <session>" row of this shell's
+  // client, or with nothing when the shell has none.
+  _toClientLineLookup(tty: string | null): string {
+    if (tty === null) {
+      return `relay_tmux_line=$(tmux list-clients -F "#{client_tty} #{client_session}" 2>/dev/null | ${NO_TERMINAL_CLIENT_FILTER} | tail -n 1);`;
+    }
+    const path = tmuxClientUtil.toTtyPath(tty);
+
+    return `relay_tmux_line=$(tmux list-clients -F "#{client_tty} #{client_session}" 2>/dev/null | grep -e "^${path} " -e "^${tty} ");`;
   },
 
   _toStdoutLines(stdout: string): string[] {

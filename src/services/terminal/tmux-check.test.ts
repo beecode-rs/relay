@@ -71,6 +71,50 @@ describe('tmuxCheckUtil.parseListOutcome', () => {
     expect(outcome).toEqual({ kind: 'listed', currentSessionName: 'work', sessionNames: [] });
   });
 
+  it('reads the current session off the client on the own terminal, whoever attached last', () => {
+    const outcome = tmuxCheckUtil.parseListOutcome({
+      ownTty: 'pts/7',
+      stdout: 'ts=work\nts=side\nrc=0\ncs=work\ncs=side\nct=/dev/pts/3:work\nct=/dev/pts/7:side\n',
+    });
+
+    expect(outcome).toEqual({ kind: 'listed', currentSessionName: 'side', sessionNames: ['work', 'side'] });
+  });
+
+  it('reports no current session when no client sits on the own terminal, whatever the newest shows', () => {
+    const outcome = tmuxCheckUtil.parseListOutcome({
+      ownTty: 'pts/7',
+      stdout: 'rc=0\ncs=side\nct=/dev/pts/3:side\n',
+    });
+
+    expect(outcome).toEqual({ kind: 'listed', currentSessionName: null, sessionNames: [] });
+  });
+
+  it('falls back to the newest client session from a listing without terminals', () => {
+    const outcome = tmuxCheckUtil.parseListOutcome({
+      ownTty: 'pts/7',
+      stdout: 'rc=0\ncs=side\ncs=work\n',
+    });
+
+    expect(outcome).toEqual({ kind: 'listed', currentSessionName: 'work', sessionNames: [] });
+  });
+
+  it('skips a control-mode client, which has no terminal, in the newest-client fallback', () => {
+    const outcome = tmuxCheckUtil.parseListOutcome({
+      stdout: 'rc=0\ncs=work\ncs=side\nct=/dev/pts/3:work\nct=:side\n',
+    });
+
+    expect(outcome).toEqual({ kind: 'listed', currentSessionName: 'work', sessionNames: [] });
+  });
+
+  it('reports no current session when only a control-mode client is attached', () => {
+    const outcome = tmuxCheckUtil.parseListOutcome({
+      ownTty: 'pts/7',
+      stdout: 'rc=0\ncs=side\nct=:side\n',
+    });
+
+    expect(outcome).toEqual({ kind: 'listed', currentSessionName: null, sessionNames: [] });
+  });
+
   it('reports a null current session when no client is attached', () => {
     const outcome = tmuxCheckUtil.parseListOutcome({
       stdout: 'ts=work\nrc=0\n',
@@ -94,10 +138,10 @@ describe('tmuxCheckUtil.parseListOutcome', () => {
 });
 
 describe('tmuxCheckUtil.loginListScript', () => {
-  it('writes the listing, client sessions, an rc marker and env details to a private file', () => {
+  it('writes the listing, client sessions and terminals, an rc marker and env details to a private file', () => {
     expect(tmuxCheckUtil.loginListScript).toBe(
       constant.tmux.pathPrelude +
-        ' umask 077; { tmux list-sessions -F "ts=#S"; echo "rc=$?"; echo "tmuxenv TMPDIR=${TMPDIR:-unset} TMUX_TMPDIR=${TMUX_TMPDIR:-unset}"; tmux list-clients -F "cs=#{client_session}"; } > "$HOME/.cmh-tmux-sessions" 2>/dev/null'
+        ' umask 077; { tmux list-sessions -F "ts=#S"; echo "rc=$?"; echo "tmuxenv TMPDIR=${TMPDIR:-unset} TMUX_TMPDIR=${TMUX_TMPDIR:-unset}"; tmux list-clients -F "cs=#{client_session}"; tmux list-clients -F "ct=#{client_tty}:#{client_session}"; } > "$HOME/.cmh-tmux-sessions" 2>/dev/null'
     );
   });
 });

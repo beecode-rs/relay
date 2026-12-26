@@ -1,5 +1,6 @@
 import type { DetectedShellKind } from '@/services/ssh/shell-history-util';
 import type { SshTerminalPort } from '@/services/terminal/ssh-terminal-port';
+import { tmuxClientUtil } from '@/services/terminal/tmux-client';
 import type {
   SshBridgeErrorCode,
   SshBridgeEventClosed,
@@ -29,6 +30,7 @@ export type MockSshBridge = SshTerminalPort & {
   readonly detectLoginShellCalls: DetectedShellKind[];
   readonly execCalls: string[];
   readonly loginShellCalls: string[];
+  readonly ownTtyCalls: string[];
   readonly readDirCalls: { path: string }[];
   readonly written: string[];
   readonly resizes: { cols: number; rows: number }[];
@@ -36,6 +38,7 @@ export type MockSshBridge = SshTerminalPort & {
   deferNextExec(): MockExecControls;
   queueDetectedShell(shell: DetectedShellKind): void;
   queueExecResult(result: SshExecResult | Error): void;
+  queueOwnTtyResult(result: SshExecResult | Error): void;
   queueReadDirEntries(entries: SshRemoteDirEntry[] | Error): void;
   failNextConnect(failure: MockConnectFailure): void;
   failNextLoginShell(error: Error): void;
@@ -53,8 +56,10 @@ export const createMockSshBridge = (): MockSshBridge => {
   const detectLoginShellCalls: DetectedShellKind[] = [];
   const execCalls: string[] = [];
   const loginShellCalls: string[] = [];
+  const ownTtyCalls: string[] = [];
   const readDirCalls: { path: string }[] = [];
   const execQueue: (SshExecResult | Error | Promise<SshExecResult>)[] = [];
+  const ownTtyQueue: (SshExecResult | Error)[] = [];
   const readDirQueue: (SshRemoteDirEntry[] | Error)[] = [];
   const written: string[] = [];
   const resizes: { cols: number; rows: number }[] = [];
@@ -104,6 +109,7 @@ export const createMockSshBridge = (): MockSshBridge => {
     detectLoginShellCalls,
     execCalls,
     loginShellCalls,
+    ownTtyCalls,
     readDirCalls,
     written,
     resizes,
@@ -131,7 +137,23 @@ export const createMockSshBridge = (): MockSshBridge => {
 
       return queued;
     },
+    // The on-connect lookup of the shell's own terminal is answered the same
+    // way: it is setup, not a tmux read, and session tests assert exact exec
+    // sequences and queue tmux results FIFO. queueOwnTtyResult feeds it;
+    // unanswered, the server named no terminal.
     async exec(command: string): Promise<SshExecResult> {
+      if (command === tmuxClientUtil.toOwnTtyScript()) {
+        ownTtyCalls.push(command);
+        const queued = ownTtyQueue.shift();
+        if (queued === undefined) {
+          return { exitCode: 0, stderr: '', stdout: '' };
+        }
+        if (queued instanceof Error) {
+          throw queued;
+        }
+
+        return queued;
+      }
       execCalls.push(command);
       const queued = execQueue.shift();
       if (queued === undefined) {
@@ -209,6 +231,9 @@ export const createMockSshBridge = (): MockSshBridge => {
     },
     queueExecResult(result: SshExecResult | Error): void {
       execQueue.push(result);
+    },
+    queueOwnTtyResult(result: SshExecResult | Error): void {
+      ownTtyQueue.push(result);
     },
     queueReadDirEntries(entries: SshRemoteDirEntry[] | Error): void {
       readDirQueue.push(entries);

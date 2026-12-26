@@ -112,19 +112,41 @@ describe('tmuxStatusUtil._isProgramInForeground', () => {
 });
 
 describe('tmuxStatusUtil.toOwnClient', () => {
-  it('takes the newest client, since zombie clients from dropped connections come first', () => {
+  it('takes the newest client without an own terminal, since zombie clients from dropped connections come first', () => {
     const own = tmuxStatusUtil.toOwnClient({
       clientRows: [
         { activity: 900, session: 'old', tty: '/dev/pts/1' },
         { activity: 100, session: 'work', tty: '/dev/pts/7' },
       ],
+      ownTty: null,
     });
 
     expect(own).toEqual({ activity: 100, session: 'work', tty: '/dev/pts/7' });
   });
 
   it('is null without clients', () => {
-    expect(tmuxStatusUtil.toOwnClient({ clientRows: [] })).toBeNull();
+    expect(tmuxStatusUtil.toOwnClient({ clientRows: [], ownTty: null })).toBeNull();
+  });
+
+  it('takes the client on the own terminal, whoever attached after it', () => {
+    const own = tmuxStatusUtil.toOwnClient({
+      clientRows: [
+        { activity: 900, session: 'old', tty: '/dev/pts/7' },
+        { activity: 950, session: 'elsewhere', tty: '/dev/pts/9' },
+      ],
+      ownTty: 'pts/7',
+    });
+
+    expect(own).toEqual({ activity: 900, session: 'old', tty: '/dev/pts/7' });
+  });
+
+  it('is null when no client sits on the own terminal, whatever else is attached', () => {
+    const own = tmuxStatusUtil.toOwnClient({
+      clientRows: [{ activity: 950, session: 'elsewhere', tty: '/dev/pts/9' }],
+      ownTty: 'pts/7',
+    });
+
+    expect(own).toBeNull();
   });
 });
 

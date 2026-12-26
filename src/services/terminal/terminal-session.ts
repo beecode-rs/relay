@@ -9,6 +9,7 @@ import type { SshTerminalPort } from '@/services/terminal/ssh-terminal-port';
 import { tmuxAttachUtil } from '@/services/terminal/tmux-attach';
 import { tmuxCheckUtil } from '@/services/terminal/tmux-check';
 import type { TmuxListOutcome } from '@/services/terminal/tmux-check';
+import { tmuxClientUtil } from '@/services/terminal/tmux-client';
 import type { TmuxLocateMatchSource } from '@/services/terminal/tmux-locate';
 import { tmuxLocateUtil } from '@/services/terminal/tmux-locate';
 import { createTerminalEmulator } from '@/services/terminal/terminal-emulator';
@@ -19,6 +20,7 @@ import { tmuxSessionStatusUtil } from '@/services/terminal/tmux-session-status';
 import type { TmuxSessionMemory, TmuxSessionStatus } from '@/services/terminal/tmux-session-status';
 import { tmuxStatusUtil } from '@/services/terminal/tmux-status';
 import type { TmuxPaneDocument } from '@/services/terminal/tmux-pane-document';
+import type { TmuxStatusClientRow } from '@/services/terminal/tmux-status';
 import type {
   SshBridgeError,
   SshBridgeEventError,
@@ -100,6 +102,12 @@ export class TerminalSession {
   private tmuxAutoAttach: Promise<void> = Promise.resolve();
   private shouldAttachTmux = true;
   private tmuxAttached = false;
+  private tmuxAttachTypedAtMs = 0;
+  // The terminal of this connection's interactive shell, which names its tmux
+  // client among all clients. Null until the server's process table named it,
+  // and for good on a server whose ps cannot; client scripts then take the
+  // newest client for this shell's.
+  private ownTty: string | null = null;
   private pendingTmuxScrollRows = 0;
   private isTmuxScrollFlushScheduled = false;
   private readonly now: () => number;
@@ -195,7 +203,7 @@ export class TerminalSession {
       const rows = this.pendingTmuxScrollRows;
       this.pendingTmuxScrollRows = 0;
       try {
-        await this.port.exec(tmuxAttachUtil.toScrollScript({ rows }));
+        await this.port.exec(tmuxAttachUtil.toScrollScript({ rows, tty: this.ownTty }));
       } catch {
         return;
       }
@@ -229,7 +237,10 @@ export class TerminalSession {
     }
     try {
       const result = await this.port.exec(
-        tmuxAttachUtil.toCaptureScript({ historyRows: constant.terminal.selection.tmuxHistoryRows })
+        tmuxAttachUtil.toCaptureScript({
+          historyRows: constant.terminal.selection.tmuxHistoryRows,
+          tty: this.ownTty,
+        })
       );
       const capture = tmuxAttachUtil.toCaptureOutcome({ stdout: result.stdout });
       if (capture === null) {
@@ -284,6 +295,8 @@ export class TerminalSession {
     this.teardownConnection();
     this.cursorTracker.reset();
     this.tmuxAttached = false;
+    this.tmuxAttachTypedAtMs = 0;
+    this.ownTty = null;
     this.pendingTmuxScrollRows = 0;
     this.connectionEpoch += 1;
     this.resetTmuxStatus();
@@ -361,9 +374,7 @@ export class TerminalSession {
       }
 
       return this.toTmuxListResult({
-        outcome: tmuxCheckUtil.parseListOutcome({
-          stdout: result.stdout,
-        }),
+        outcome: tmuxCheckUtil.parseListOutcome({ stdout: result.stdout, ownTty: this.ownTty }),
       });
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
@@ -392,7 +403,7 @@ export class TerminalSession {
       if (sessionRows.length === 0) {
         return null;
       }
-      const ownClient = tmuxStatusUtil.toOwnClient({ clientRows });
+      const ownClient = tmuxStatusUtil.toOwnClient({ clientRows, ownTty: this.ownTty });
       // The attach command was typed but its client is not up yet: reporting
       // no current session would make the caller forget the remembered one.
       if (this.tmuxAttached && ownClient === null) {
@@ -509,9 +520,12 @@ export class TerminalSession {
       if (snapshot.parentPids !== null) {
         this.parentPidSample = { parentPids: new Set(snapshot.parentPids), sampledAtMs: nowMs };
       }
-      // Without an attached shell the newest client is someone else's, so
+      // Without an attached shell the own client is someone else's, so
       // nothing is this app's and every client counts as elsewhere.
-      const ownClient = this.tmuxAttached ? tmuxStatusUtil.toOwnClient({ clientRows: snapshot.clientRows }) : null;
+      this.syncTmuxAttached(snapshot.clientRows);
+      const ownClient = this.tmuxAttached
+        ? tmuxStatusUtil.toOwnClient({ clientRows: snapshot.clientRows, ownTty: this.ownTty })
+        : null;
       const evaluation = tmuxSessionStatusUtil.evaluate({
         facts: tmuxStatusUtil.toSessionFacts({ ownClientTty: ownClient?.tty ?? null, snapshot }),
         memoryByName: this.tmuxStatusMemory,
@@ -613,10 +627,11 @@ export class TerminalSession {
     if (this.state.status !== 'connected') {
       return false;
     }
-    // The out-of-band switch targets the newest tmux client, which is only this
-    // shell while it is attached; a detached shell would instead switch some
-    // other client (a zombie from a dropped connection, another device), so it
-    // attaches in the shell itself.
+    // The out-of-band switch goes to this shell's own client, the one on its
+    // tty; only without the tty does it go to the newest client, which is
+    // this shell's only while it is attached - a detached shell would then
+    // switch some other client (a zombie from a dropped connection, another
+    // device).
     if (!this.tmuxAttached) {
       return this.attachTmuxSessionInShell({ sessionName: params.sessionName });
     }
@@ -624,6 +639,7 @@ export class TerminalSession {
       const result = await this.port.exec(
         tmuxAttachUtil.toFocusScript({
           sessionName: params.sessionName,
+          tty: this.ownTty,
         })
       );
       if (this.state.status !== 'connected') {
@@ -634,6 +650,10 @@ export class TerminalSession {
         return false;
       }
       if (outcome.kind === 'detached') {
+        // No client on this shell's tty, or without the tty no client at all:
+        // the shell is not attached, whatever the flag still says. The typed
+        // attach may have failed, or tmux let the shell go since (a detach by
+        // key, its last session killed).
         return this.attachTmuxSessionInShell({ sessionName: params.sessionName });
       }
 
@@ -647,17 +667,25 @@ export class TerminalSession {
     if (this.state.status !== 'connected') {
       return false;
     }
-    // Nothing of this shell's to detach; the newest client belongs to someone else.
+    // Nothing of this shell's to detach: its client is the one on its tty,
+    // and only without the tty the newest client, which belongs to someone
+    // else while this shell is detached.
     if (!this.tmuxAttached) {
       return true;
     }
     try {
-      const result = await this.port.exec(tmuxAttachUtil.toDetachScript());
+      const result = await this.port.exec(tmuxAttachUtil.toDetachScript({ tty: this.ownTty }));
       if (this.state.status !== 'connected') {
         return false;
       }
       const outcome = tmuxAttachUtil.toDetachOutcome({ stdout: result.stdout });
       if (outcome.kind === 'detached') {
+        this.tmuxAttached = false;
+      }
+      // No client on this shell's tty means this shell has none either, so
+      // it is not attached - unless an attach was typed a moment ago and its
+      // client is still starting.
+      if (outcome.kind === 'none' && this.isTmuxAttachSettled()) {
         this.tmuxAttached = false;
       }
 
@@ -761,10 +789,67 @@ export class TerminalSession {
   }
 
   private attachTmuxSessionInShell(params: { sessionName: string }): boolean {
-    const attachCommand = tmuxAttachUtil.toAttachSessionCommand({ sessionName: params.sessionName });
+    return this.typeTmuxAttach(tmuxAttachUtil.toAttachSessionCommand({ sessionName: params.sessionName }));
+  }
+
+  // Types an attach line into the shell and records, when it went out, that
+  // this shell is attached from now on and when the typing went out: the
+  // client takes a moment to appear, which a status poll in between must not
+  // read as a shell that left tmux.
+  private typeTmuxAttach(attachCommand: string): boolean {
     this.tmuxAttached = this.typeShellLine(attachCommand);
+    if (this.tmuxAttached) {
+      this.tmuxAttachTypedAtMs = this.now();
+    }
 
     return this.tmuxAttached;
+  }
+
+  private isTmuxAttachSettled(): boolean {
+    return this.now() - this.tmuxAttachTypedAtMs >= constant.tmux.ownClient.attachGraceMs;
+  }
+
+  // Keeps the attached flag true to the client tmux lists on this shell's
+  // tty. The shell leaves tmux on its own as well - a detach by key, its last
+  // session killed, an attach that was typed but failed - and attaches by
+  // itself after a typed attach that never showed up. Without the tty the
+  // listing cannot tell this shell's client from another one, so the flag
+  // stands. Only a poll past the attach grace takes a missing client for a
+  // detached shell; one inside it sees a client still starting.
+  private syncTmuxAttached(clientRows: TmuxStatusClientRow[]): void {
+    if (this.ownTty === null) {
+      return;
+    }
+    const ownClient = tmuxStatusUtil.toOwnClient({ clientRows, ownTty: this.ownTty });
+    if (ownClient !== null) {
+      this.tmuxAttached = true;
+      return;
+    }
+    if (this.tmuxAttached && this.isTmuxAttachSettled()) {
+      this.tmuxAttached = false;
+    }
+  }
+
+  // Names the terminal of this connection's interactive shell (see
+  // tmuxClientUtil). It runs right after the on-connect tmux setup, while
+  // the connection is young and its interactive shell is the only process of
+  // its with a terminal: the login shell a listing opens later would be a
+  // second one, and the two could not be told apart. A failed run, or a
+  // server whose ps cannot report terminals, leaves the tty unknown for the
+  // rest of the connection.
+  private async resolveOwnTty(params: { epoch: number }): Promise<void> {
+    if (!this.isConnectionCurrent(params.epoch)) {
+      return;
+    }
+    try {
+      const result = await this.port.exec(tmuxClientUtil.toOwnTtyScript());
+      if (!this.isConnectionCurrent(params.epoch)) {
+        return;
+      }
+      this.ownTty = tmuxClientUtil.toOwnTty({ snapshot: tmuxClientUtil.parse({ stdout: result.stdout }) });
+    } catch {
+      return;
+    }
   }
 
   // Internal command lines (tmux attach, history setup) are typed into the
@@ -944,12 +1029,14 @@ export class TerminalSession {
   // after it; the detection probe runs on the exec channel, so it adds no
   // history itself.
   private async initializeTmuxAfterConnect(): Promise<void> {
+    const epoch = this.connectionEpoch;
     const shell = await this.port.detectLoginShell();
     const enableLine = shellHistoryUtil.toEnableLine({ shell });
     if (enableLine !== null) {
       await this.typeInternalLine(enableLine);
     }
     await this.checkTmux();
+    await this.resolveOwnTty({ epoch });
   }
 
   private async typeInternalLine(line: string): Promise<void> {
@@ -979,7 +1066,7 @@ export class TerminalSession {
           preferredSessionName: this.profile?.lastTmuxSessionName,
           startPath: this.profile?.remotePath,
         });
-        this.tmuxAttached = this.typeShellLine(attachCommand);
+        this.typeTmuxAttach(attachCommand);
         return;
       }
       if (probe.tmuxStatus !== 'missing') {

@@ -1,6 +1,9 @@
 import { constant } from '@/constants/constant';
+import { tmuxClientUtil } from '@/services/terminal/tmux-client';
 
 const PACKAGE_MANAGERS = ['apt-get', 'dnf', 'yum', 'apk', 'pacman', 'zypper', 'brew', 'pkg'] as const;
+const CLIENT_TTY_PREFIX = 'ct=';
+const CLIENT_TTY_SEPARATOR = ':';
 const CS_PREFIX_LENGTH = 'cs='.length;
 const PM_PREFIX_LENGTH = 'pm='.length;
 const TMUXENV_PREFIX_LENGTH = 'tmuxenv '.length;
@@ -25,9 +28,11 @@ export const tmuxCheckUtil = {
   probeScript:
     `sh -c '${constant.tmux.pathPrelude} command -v tmux >/dev/null 2>&1 && echo tmux=present || echo tmux=missing; for pm in apt-get dnf yum apk pacman zypper brew pkg; do if command -v $pm >/dev/null 2>&1; then echo pm=$pm; break; fi; done; echo uid=$(id -u 2>/dev/null || echo unknown)'`,
 
+  // Clients are listed twice: by session (cs=) and by terminal and session
+  // (ct=). Session names never contain ':', so it separates the two.
   loginListScript:
     constant.tmux.pathPrelude +
-    ' umask 077; { tmux list-sessions -F "ts=#S"; echo "rc=$?"; echo "tmuxenv TMPDIR=${TMPDIR:-unset} TMUX_TMPDIR=${TMUX_TMPDIR:-unset}"; tmux list-clients -F "cs=#{client_session}"; } > "$HOME/.cmh-tmux-sessions" 2>/dev/null',
+    ' umask 077; { tmux list-sessions -F "ts=#S"; echo "rc=$?"; echo "tmuxenv TMPDIR=${TMPDIR:-unset} TMUX_TMPDIR=${TMUX_TMPDIR:-unset}"; tmux list-clients -F "cs=#{client_session}"; tmux list-clients -F "ct=#{client_tty}:#{client_session}"; } > "$HOME/.cmh-tmux-sessions" 2>/dev/null',
 
   readListScript: 'cat "$HOME/.cmh-tmux-sessions" 2>/dev/null || true',
 
@@ -41,9 +46,12 @@ export const tmuxCheckUtil = {
     };
   },
 
-  parseListOutcome(params: { stdout: string }): TmuxListOutcome {
+  // ownTty: the terminal of this app's own shell, when the server named it;
+  // it decides which client is this shell's (see _currentSessionNameOf).
+  parseListOutcome(params: { stdout: string; ownTty?: string | null }): TmuxListOutcome {
     return tmuxCheckUtil._listOutcomeOf({
       lines: tmuxCheckUtil._toLines(params.stdout),
+      ownTty: params.ownTty ?? null,
     });
   },
 
@@ -71,21 +79,22 @@ export const tmuxCheckUtil = {
       .join(' && ');
   },
 
-  _listOutcomeOf(params: { lines: string[] }): TmuxListOutcome {
-    const rcLine = params.lines.find((line) => {
+  _listOutcomeOf(params: { lines: string[]; ownTty: string | null }): TmuxListOutcome {
+    const { lines, ownTty } = params;
+    const rcLine = lines.find((line) => {
       return line.startsWith('rc=');
     });
     if (rcLine === undefined) {
       return { kind: 'not-run' };
     }
     if (rcLine !== 'rc=0') {
-      return { kind: 'no-server', envDetails: tmuxCheckUtil._envDetailsOf(params.lines) };
+      return { kind: 'no-server', envDetails: tmuxCheckUtil._envDetailsOf(lines) };
     }
 
     return {
       kind: 'listed',
-      currentSessionName: tmuxCheckUtil._currentSessionNameOf(params.lines),
-      sessionNames: tmuxCheckUtil._sessionNamesOf(params.lines),
+      currentSessionName: tmuxCheckUtil._currentSessionNameOf({ lines, ownTty }),
+      sessionNames: tmuxCheckUtil._sessionNamesOf(lines),
     };
   },
 
@@ -118,7 +127,38 @@ export const tmuxCheckUtil = {
     return matched;
   },
 
-  _currentSessionNameOf(lines: string[]): string | null {
+  // The current session is the one this shell's own client shows. The
+  // listing names each client's terminal (ct= lines): with ownTty, the
+  // client on that terminal is read off, so another device's client that
+  // attached after this one no longer passes for it. Without ownTty, or
+  // from a listing without terminals, it is the newest client's session:
+  // dropped connections leave zombie clients behind, listed oldest first,
+  // so the newest is this shell's while nothing attached after it. A
+  // control-mode client has no terminal and is skipped either way: Tmux
+  // Companion keeps one on every session, and it is nobody's screen.
+  _currentSessionNameOf(params: { lines: string[]; ownTty: string | null }): string | null {
+    const { lines, ownTty } = params;
+    const clientRows = lines
+      .filter((line) => {
+        return line.startsWith(CLIENT_TTY_PREFIX);
+      })
+      .map((line) => {
+        return tmuxCheckUtil._toClientTtySession({ row: line.slice(CLIENT_TTY_PREFIX.length) });
+      });
+    if (ownTty !== null && clientRows.length > 0) {
+      const ownRow = clientRows.find((row) => {
+        return row.tty !== '' && tmuxClientUtil.isSameTty(row.tty, ownTty);
+      });
+
+      return ownRow?.session || null;
+    }
+    const terminalRows = clientRows.filter((row) => {
+      return row.tty !== '';
+    });
+    const newestRow = terminalRows[terminalRows.length - 1];
+    if (newestRow !== undefined) {
+      return newestRow.session || null;
+    }
     const clientSessions = lines
       .filter((line) => {
         return line.startsWith('cs=');
@@ -132,6 +172,18 @@ export const tmuxCheckUtil = {
     }
 
     return lastClientSession;
+  },
+
+  // One "<tty>:<session>" row of the listing. Session names never contain
+  // ':', so the first one separates the two; a control-mode client's tty is
+  // empty.
+  _toClientTtySession(params: { row: string }): { session: string; tty: string } {
+    const separatorIndex = params.row.indexOf(CLIENT_TTY_SEPARATOR);
+    if (separatorIndex === -1) {
+      return { session: '', tty: '' };
+    }
+
+    return { session: params.row.slice(separatorIndex + CLIENT_TTY_SEPARATOR.length), tty: params.row.slice(0, separatorIndex) };
   },
 
   _sessionNamesOf(lines: string[]): string[] {

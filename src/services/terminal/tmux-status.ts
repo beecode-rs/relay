@@ -1,4 +1,5 @@
 import { constant } from '@/constants/constant';
+import { tmuxClientUtil } from '@/services/terminal/tmux-client';
 
 // Session names can never contain ':' (tmux replaces it), so ':' separates
 // the fields; the session name always comes last so it can be rejoined
@@ -101,11 +102,24 @@ export const tmuxStatusUtil = {
     };
   },
 
-  // Dropped mobile connections leave zombie clients behind and list-clients
-  // returns them oldest first, so this app's live client is the newest one -
-  // the same rule the focus, detach and scroll scripts follow.
-  toOwnClient(params: { clientRows: TmuxStatusClientRow[] }): TmuxStatusClientRow | null {
-    return params.clientRows[params.clientRows.length - 1] ?? null;
+  // This shell's own client. Known by its terminal when the server named the
+  // shell's (ownTty): a terminal on another device, or the web build, that
+  // attached after this one is then no longer taken for it. Without the tty
+  // it is the newest client: dropped mobile connections leave zombie clients
+  // behind and list-clients returns them oldest first, so the newest is this
+  // shell's only while nothing attached after it - the rule the focus,
+  // detach and scroll scripts fall back to as well.
+  toOwnClient(params: { clientRows: TmuxStatusClientRow[]; ownTty: string | null }): TmuxStatusClientRow | null {
+    const { clientRows, ownTty } = params;
+    if (ownTty !== null) {
+      return (
+        clientRows.find((clientRow) => {
+          return tmuxClientUtil.isSameTty(clientRow.tty, ownTty);
+        }) ?? null
+      );
+    }
+
+    return clientRows[clientRows.length - 1] ?? null;
   },
 
   toSessionFacts(params: { ownClientTty: string | null; snapshot: TmuxStatusSnapshot }): TmuxSessionFacts[] {

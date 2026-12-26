@@ -1,4 +1,5 @@
 import { createMockSshBridge } from '@/services/terminal/mock-ssh-bridge';
+import { tmuxClientUtil } from '@/services/terminal/tmux-client';
 import type { SshConnectOptions } from '@/services/terminal/ssh-terminal-types';
 
 const profile: SshConnectOptions = {
@@ -165,5 +166,20 @@ describe('createMockSshBridge', () => {
     expect(bridge.detectLoginShellCalls).toEqual(['zsh', 'unknown']);
     expect(bridge.execCalls).toEqual([]);
     await expect(bridge.exec('probe')).resolves.toEqual({ exitCode: 0, stderr: '', stdout: 'untouched' });
+  });
+
+  it('answers the own terminal lookup from its own queue without touching the exec queue', async () => {
+    const bridge = createMockSshBridge();
+    bridge.queueOwnTtyResult({ exitCode: 0, stderr: '', stdout: 'self=1\n' });
+    bridge.queueOwnTtyResult(new Error('exec channel refused'));
+    bridge.queueExecResult({ exitCode: 0, stderr: '', stdout: 'untouched' });
+    const script = tmuxClientUtil.toOwnTtyScript();
+
+    await expect(bridge.exec(script)).resolves.toEqual({ exitCode: 0, stderr: '', stdout: 'self=1\n' });
+    await expect(bridge.exec(script)).rejects.toThrow('exec channel refused');
+    await expect(bridge.exec(script)).resolves.toEqual({ exitCode: 0, stderr: '', stdout: '' });
+    expect(bridge.ownTtyCalls).toEqual([script, script, script]);
+    expect(bridge.execCalls).toEqual([]);
+    await expect(bridge.exec('probe')).resolves.toMatchObject({ stdout: 'untouched' });
   });
 });

@@ -2,7 +2,7 @@ import { tmuxAttachUtil } from '@/services/terminal/tmux-attach';
 import { constant } from '@/constants/constant';
 
 describe('tmuxAttachUtil.toDetachScript', () => {
-  it('detaches the newest tmux client', () => {
+  it('detaches the newest tmux client, the fallback without an own terminal', () => {
     const script = tmuxAttachUtil.toDetachScript();
 
     expect(script).toContain('tmux list-clients -F "#{client_tty} #{client_session}"');
@@ -10,11 +10,27 @@ describe('tmuxAttachUtil.toDetachScript', () => {
     expect(script).toContain('tmux detach-client -t "$relay_tmux_tty"');
   });
 
+  it('detaches only the client on the own terminal, named by tmux by path or by name', () => {
+    const script = tmuxAttachUtil.toDetachScript({ tty: 'pts/7' });
+
+    expect(script).toContain('relay_tmux_tty=$(tmux list-clients -F "#{client_tty}" 2>/dev/null | grep -x -e "/dev/pts/7" -e "pts/7")');
+    expect(script).not.toContain('tail -n 1');
+    expect(script).toContain('tmux detach-client -t "$relay_tmux_tty"');
+    expect(script).toContain('echo tmux-detach=none');
+  });
+
   it('echoes distinct markers for the detached and no-client outcomes', () => {
     const script = tmuxAttachUtil.toDetachScript();
 
     expect(script).toContain('echo tmux-detach=detached');
     expect(script).toContain('echo tmux-detach=none');
+  });
+
+  it('skips control-mode clients, which have no terminal, in the newest-client fallback', () => {
+    expect(tmuxAttachUtil.toDetachScript()).toContain('grep -v "^ " | tail -n 1');
+    expect(tmuxAttachUtil.toFocusScript({ sessionName: 'work' })).toContain('grep -v "^ " | tail -n 1');
+    expect(tmuxAttachUtil.toScrollScript({ rows: -1 })).toContain('grep -v "^ " | tail -n 1');
+    expect(tmuxAttachUtil.toCaptureScript({ historyRows: 10 })).toContain('grep -v "^ " | tail -n 1');
   });
 
   it('resolves tmux through the shared PATH prelude so a user-installed tmux wins', () => {
@@ -154,13 +170,31 @@ describe('tmuxAttachUtil.toCreateSessionScript', () => {
 });
 
 describe('tmuxAttachUtil.toFocusScript', () => {
-  it('switches the newest tmux client to the named session', () => {
+  it('switches the newest tmux client to the named session, the fallback without an own terminal', () => {
     const script = tmuxAttachUtil.toFocusScript({ sessionName: 'work' });
 
     expect(script).toContain('relay_tmux_name=work');
     expect(script).toContain('tmux list-clients -F "#{client_tty} #{client_session}"');
     expect(script).toContain('tail -n 1');
     expect(script).toContain('tmux switch-client -c "$relay_tmux_tty" -t "$relay_tmux_name"');
+  });
+
+  it('switches only the client on the own terminal to the named session, whoever attached after it', () => {
+    const script = tmuxAttachUtil.toFocusScript({ sessionName: 'work', tty: 'pts/7' });
+
+    expect(script).toContain('relay_tmux_name=work');
+    expect(script).toContain('relay_tmux_tty=$(tmux list-clients -F "#{client_tty}" 2>/dev/null | grep -x -e "/dev/pts/7" -e "pts/7")');
+    expect(script).not.toContain('tail -n 1');
+    expect(script).toContain('tmux switch-client -c "$relay_tmux_tty" -t "$relay_tmux_name"');
+    expect(script).toContain('echo tmux-focus=detached');
+  });
+
+  it('keeps the sh -c body free of single quotes with an own terminal', () => {
+    const script = tmuxAttachUtil.toFocusScript({ sessionName: 'work', tty: 'pts/7' });
+    const body = script.slice(script.indexOf("sh -c '") + "sh -c '".length, -1);
+
+    expect(script.endsWith("'")).toBe(true);
+    expect(body).not.toContain("'");
   });
 
   it('echoes distinct markers for the switched and detached outcomes', () => {
@@ -301,6 +335,16 @@ describe('tmuxAttachUtil.toScrollScript', () => {
 
     expect(script).toContain('echo tmux-scroll=none');
   });
+
+  it('scrolls the session of the client on the own terminal, not the newest client', () => {
+    const script = tmuxAttachUtil.toScrollScript({ rows: -3, tty: 'pts/7' });
+
+    expect(script).toContain(
+      'relay_tmux_line=$(tmux list-clients -F "#{client_tty} #{client_session}" 2>/dev/null | grep -e "^/dev/pts/7 " -e "^pts/7 ");'
+    );
+    expect(script).not.toContain('tail -n 1');
+    expect(script).toContain('echo tmux-scroll=none');
+  });
 });
 
 describe('tmuxAttachUtil.toScrollOutcome', () => {
@@ -393,6 +437,19 @@ describe('tmuxAttachUtil.toCaptureScript', () => {
     expect(script).toContain('tail -n 1');
     expect(script).toContain('#{pane_id} #{pane_top} #{pane_left} #{pane_width} #{pane_height} #{scroll_position}');
     expect(script).toContain('capture-pane -p -e -t "$1" -S -$((${6:-0} + 1000))');
+  });
+
+  it('captures the pane of the client on the own terminal, not the newest client', () => {
+    const script = tmuxAttachUtil.toCaptureScript({ historyRows: 1000, tty: 'pts/7' });
+    expect(script).toContain('grep -e "^/dev/pts/7 " -e "^pts/7 "');
+    expect(script).not.toContain('tail -n 1');
+    expect(script).toContain('capture-pane -p -e -t "$1" -S -$((${6:-0} + 1000))');
+  });
+
+  it('keeps the inner script free of single quotes with an own terminal', () => {
+    const script = tmuxAttachUtil.toCaptureScript({ historyRows: 10, tty: 'pts/7' });
+    const inner = script.slice("sh -c '".length, -1);
+    expect(inner).not.toContain("'");
   });
 
   it('keeps the inner script free of single quotes that would end the sh -c wrapper', () => {
