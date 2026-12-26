@@ -1,5 +1,8 @@
+import { serverHostnameStore } from '@/services/connection/server-hostname-store';
+import type { ServerHostnameStore } from '@/services/connection/server-hostname-store';
 import { createSsh2ShellClient } from '@/services/ssh/ssh2-shell-client';
 import { TerminalSession } from '@/services/terminal/terminal-session';
+import type { TerminalSessionStatus } from '@/services/terminal/terminal-session';
 import type { SshTerminalPort } from '@/services/terminal/ssh-terminal-port';
 import type { SshConnectOptions } from '@/services/terminal/ssh-terminal-types';
 
@@ -20,9 +23,12 @@ export class TerminalSessionRegistry {
   private readonly entries = new Map<string, TerminalSessionEntry>();
   private readonly listeners = new Set<TerminalSessionRegistryListener>();
   private readonly removalSubscriptions = new Map<string, () => void>();
+  private readonly lastStatusByProfileId = new Map<string, TerminalSessionStatus>();
+  private readonly hostnameStore: ServerHostnameStore;
   private readonly portFactory: () => SshTerminalPort;
 
-  constructor(params: { portFactory?: () => SshTerminalPort } = {}) {
+  constructor(params: { hostnameStore?: ServerHostnameStore; portFactory?: () => SshTerminalPort } = {}) {
+    this.hostnameStore = params.hostnameStore ?? serverHostnameStore;
     this.portFactory = params.portFactory ?? createSsh2ShellClient;
   }
 
@@ -62,19 +68,44 @@ export class TerminalSessionRegistry {
       session,
     };
     this.entries.set(params.profileId, entry);
-    // A closed session (user disconnect or remote drop) leaves the connected
-    // set; errored/host-key sessions stay so they can be reconnected.
-    this.removalSubscriptions.set(
-      params.profileId,
-      session.subscribe((state) => {
-        if (state.status === 'closed') {
-          this.remove(params.profileId);
-        }
-      })
-    );
+    this.watchSession({ profileId: params.profileId, session });
     this.notify();
     await session.start(params.connectOptions, startParams);
     return entry;
+  }
+
+  // A closed session (user disconnect or remote drop) leaves the connected
+  // set; errored/host-key sessions stay so they can be reconnected. Every
+  // time the session comes out connected, from here or from an accepted
+  // host key, the hostname of its machine is learned once.
+  private watchSession(params: { profileId: string; session: TerminalSession }): void {
+    this.removalSubscriptions.set(
+      params.profileId,
+      params.session.subscribe((state) => {
+        const isNewlyConnected =
+          state.status === 'connected' && this.lastStatusByProfileId.get(params.profileId) !== 'connected';
+        this.lastStatusByProfileId.set(params.profileId, state.status);
+        if (state.status === 'closed') {
+          this.remove(params.profileId);
+        }
+        if (isNewlyConnected) {
+          void this.rememberHostname({ profileId: params.profileId, session: params.session });
+        }
+      })
+    );
+  }
+
+  // Best effort: a read that learns nothing, or a write that fails, leaves
+  // whatever was remembered for the profile before.
+  private async rememberHostname(params: { profileId: string; session: TerminalSession }): Promise<void> {
+    try {
+      const hostname = await params.session.readMachineHostname();
+      if (hostname !== null) {
+        await this.hostnameStore.save({ hostname, id: params.profileId });
+      }
+    } catch {
+      return;
+    }
   }
 
   disconnect(profileId: string): void {
@@ -89,6 +120,7 @@ export class TerminalSessionRegistry {
   remove(profileId: string): void {
     this.removalSubscriptions.get(profileId)?.();
     this.removalSubscriptions.delete(profileId);
+    this.lastStatusByProfileId.delete(profileId);
     if (this.entries.delete(profileId)) {
       this.notify();
     }

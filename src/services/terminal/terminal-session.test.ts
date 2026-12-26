@@ -7,6 +7,7 @@ import { TerminalSession } from '@/services/terminal/terminal-session';
 import type { TerminalSessionState, TerminalSessionStatus } from '@/services/terminal/terminal-session';
 import { tmuxAttachUtil } from '@/services/terminal/tmux-attach';
 import { tmuxCheckUtil } from '@/services/terminal/tmux-check';
+import { tmuxLocateUtil } from '@/services/terminal/tmux-locate';
 import { tmuxStatusUtil } from '@/services/terminal/tmux-status';
 import type { SshConnectOptions } from '@/services/terminal/ssh-terminal-types';
 
@@ -1620,5 +1621,218 @@ describe('TerminalSession.readTmuxSessions', () => {
     controls.resolve({ exitCode: 0, stderr: '', stdout: 'ts=work\nrc=0\n' });
 
     expect(await listing).toEqual({ kind: 'sessions', currentSessionName: null, sessionNames: ['work'] });
+  });
+});
+
+describe('TerminalSession.readMachineHostname', () => {
+  const HOSTNAME_STDOUT = 'workstation-42\n';
+
+  it('waits out the tmux auto-attach, then reads the hostname over one exec', async () => {
+    const { bridge, session } = createHarness();
+    const controls = bridge.deferNextExec();
+    await session.start(profile);
+
+    const read = session.readMachineHostname();
+    await waitForEmulatorWrites();
+    expect(bridge.execCalls).toEqual([tmuxCheckUtil.probeScript]);
+
+    controls.resolve({ exitCode: 0, stderr: '', stdout: 'tmux=missing\npm=apt-get\nuid=1000\n' });
+    bridge.queueExecResult({ exitCode: 0, stderr: '', stdout: HOSTNAME_STDOUT });
+
+    expect(await read).toBe('workstation-42');
+    expect(bridge.execCalls).toEqual([tmuxCheckUtil.probeScript, 'hostname']);
+    expect(bridge.loginShellCalls).toEqual([]);
+  });
+
+  it('returns null while not connected, without an exec', async () => {
+    const { bridge, session } = createHarness();
+
+    expect(await session.readMachineHostname()).toBeNull();
+    expect(bridge.execCalls).toEqual([]);
+  });
+
+  it('returns null when the exec fails, prints nothing or exits non-zero', async () => {
+    const { bridge, session } = createHarness();
+    await session.start(profile);
+    await waitForEmulatorWrites();
+
+    bridge.queueExecResult(new Error('exec channel refused'));
+    expect(await session.readMachineHostname()).toBeNull();
+
+    bridge.queueExecResult({ exitCode: 0, stderr: '', stdout: '\n' });
+    expect(await session.readMachineHostname()).toBeNull();
+
+    bridge.queueExecResult({ exitCode: 127, stderr: 'hostname: not found', stdout: HOSTNAME_STDOUT });
+    expect(await session.readMachineHostname()).toBeNull();
+    expect(bridge.loginShellCalls).toEqual([]);
+  });
+
+  it('keeps the last non-empty line, so an rc that prints during the exec does not hide the hostname', async () => {
+    const { bridge, session } = createHarness();
+    await session.start(profile);
+    await waitForEmulatorWrites();
+
+    // A fish config.fish or a BASH_ENV script prints in a non-interactive exec too.
+    bridge.queueExecResult({
+      exitCode: 0,
+      stderr: '',
+      stdout: 'Welcome to fish, the friendly interactive shell\n> set -g fish_greeting\nworkstation-42\n',
+    });
+
+    expect(await session.readMachineHostname()).toBe('workstation-42');
+  });
+
+  it('ignores blank lines around the hostname and a carriage return before it', async () => {
+    const { bridge, session } = createHarness();
+    await session.start(profile);
+    await waitForEmulatorWrites();
+
+    bridge.queueExecResult({ exitCode: 0, stderr: '', stdout: '\nworkstation-42\r\n\n   \n' });
+
+    expect(await session.readMachineHostname()).toBe('workstation-42');
+  });
+
+  it('does not issue the read onto a connection that closed while it waited', async () => {
+    const { bridge, session } = createHarness();
+    const controls = bridge.deferNextExec();
+    await session.start(profile);
+
+    const read = session.readMachineHostname();
+    await waitForEmulatorWrites();
+    bridge.emitClosed('eof');
+    controls.resolve({ exitCode: 0, stderr: '', stdout: 'tmux=missing\npm=apt-get\nuid=1000\n' });
+
+    expect(await read).toBeNull();
+    expect(bridge.execCalls).toEqual([tmuxCheckUtil.probeScript]);
+  });
+
+  it('returns null when the connection changed meanwhile', async () => {
+    const { bridge, session } = createHarness();
+    await session.start(profile);
+    await waitForEmulatorWrites();
+    const controls = bridge.deferNextExec();
+    const read = session.readMachineHostname();
+    await waitForEmulatorWrites();
+
+    await session.start(profile);
+    controls.resolve({ exitCode: 0, stderr: '', stdout: HOSTNAME_STDOUT });
+
+    expect(await read).toBeNull();
+    expect(session.status).toBe('connected');
+  });
+});
+
+describe('TerminalSession.locateTmuxSession', () => {
+  // The agent (9001) runs under the shell of the pane of "work" (4101); "play" sits in another directory.
+  const STDOUT =
+    'P:4101:1700000002:/home/user/app:work\n' +
+    'P:4201:1700000090:/home/user/other:play\n' +
+    'R:9001 80088\n' +
+    'R:80088 4101\n' +
+    'R:4101 3900\n' +
+    'R:3900 1\n';
+
+  it('waits out the tmux auto-attach, then names the session holding the pid over one exec', async () => {
+    const { bridge, session } = createHarness();
+    const controls = bridge.deferNextExec();
+    await session.start(profile);
+
+    const located = session.locateTmuxSession({ pid: 9001 });
+    await waitForEmulatorWrites();
+    expect(bridge.execCalls).toEqual([tmuxCheckUtil.probeScript]);
+
+    controls.resolve({ exitCode: 0, stderr: '', stdout: 'tmux=missing\npm=apt-get\nuid=1000\n' });
+    bridge.queueExecResult({ exitCode: 0, stderr: '', stdout: STDOUT });
+
+    expect(await located).toEqual({ kind: 'found', matchedBy: 'pid', sessionName: 'work' });
+    expect(bridge.execCalls).toEqual([tmuxCheckUtil.probeScript, tmuxLocateUtil.toLocateScript()]);
+    expect(bridge.loginShellCalls).toEqual([]);
+  });
+
+  it('answers with the cwd fallback when the pid sits under no pane', async () => {
+    const harness = createHarness();
+    const { bridge, session } = harness;
+    await startWithTmuxAttached(harness);
+    bridge.queueExecResult({
+      exitCode: 0,
+      stderr: '',
+      stdout: 'P:4201:1700000090:/home/user/other:play\nR:9001 3900\nR:3900 1\n',
+    });
+
+    const located = await session.locateTmuxSession({ cwd: '/home/user/other', pid: 9001 });
+
+    expect(located).toEqual({ kind: 'found', matchedBy: 'cwd', sessionName: 'play' });
+  });
+
+  it('reports not-found when no pane holds the pid and no cwd is given', async () => {
+    const harness = createHarness();
+    const { bridge, session } = harness;
+    await startWithTmuxAttached(harness);
+    bridge.queueExecResult({ exitCode: 0, stderr: '', stdout: STDOUT });
+
+    expect(await session.locateTmuxSession({ pid: 5555 })).toEqual({ kind: 'not-found' });
+  });
+
+  it('reports an error while not connected, without an exec', async () => {
+    const { bridge, session } = createHarness();
+
+    expect(await session.locateTmuxSession({ pid: 9001 })).toEqual({
+      kind: 'error',
+      message: 'Could not locate the tmux session: the terminal is not connected',
+    });
+    expect(bridge.execCalls).toEqual([]);
+  });
+
+  it('reports an error when the exec fails or the script exits non-zero', async () => {
+    const harness = createHarness();
+    const { bridge, session } = harness;
+    await startWithTmuxAttached(harness);
+
+    bridge.queueExecResult(new Error('exec channel refused'));
+    expect(await session.locateTmuxSession({ pid: 9001 })).toEqual({
+      kind: 'error',
+      message: 'Could not locate the tmux session: exec channel refused',
+    });
+
+    bridge.queueExecResult({ exitCode: 127, stderr: 'sh: ps: not found', stdout: STDOUT });
+    expect(await session.locateTmuxSession({ pid: 9001 })).toEqual({
+      kind: 'error',
+      message: 'Could not locate the tmux session: the remote script exited with code 127',
+    });
+    expect(bridge.loginShellCalls).toEqual([]);
+  });
+
+  it('reports an error when the connection changed meanwhile', async () => {
+    const { bridge, session } = createHarness();
+    await session.start(profile);
+    await waitForEmulatorWrites();
+    const controls = bridge.deferNextExec();
+    const located = session.locateTmuxSession({ pid: 9001 });
+    await waitForEmulatorWrites();
+
+    await session.start(profile);
+    controls.resolve({ exitCode: 0, stderr: '', stdout: STDOUT });
+
+    expect(await located).toEqual({
+      kind: 'error',
+      message: 'Could not locate the tmux session: the connection changed meanwhile',
+    });
+  });
+
+  it('does not issue the locate onto a connection that closed while it waited', async () => {
+    const { bridge, session } = createHarness();
+    const controls = bridge.deferNextExec();
+    await session.start(profile);
+
+    const located = session.locateTmuxSession({ pid: 9001 });
+    await waitForEmulatorWrites();
+    bridge.emitClosed('eof');
+    controls.resolve({ exitCode: 0, stderr: '', stdout: 'tmux=missing\npm=apt-get\nuid=1000\n' });
+
+    expect(await located).toEqual({
+      kind: 'error',
+      message: 'Could not locate the tmux session: the connection changed meanwhile',
+    });
+    expect(bridge.execCalls).toEqual([tmuxCheckUtil.probeScript]);
   });
 });

@@ -10,6 +10,7 @@ The detail behind the [README](../../README.md) feature list — settings, edge 
 - **Terminal** — interactive `xterm-256color` shell; extra-keys row with special, F1–F12, and select layers; hidden-keyboard input; live PTY resize; pinch-to-zoom or settings font size; full screen from a floating button; landscape layout; text selection with copy; modifier lock; scrollback with tmux-aware remote scrolling; tap to click inside programs that track the mouse.
 - **tmux sessions** — a drawer to switch, create, rename, clone, and delete sessions; sessions survive disconnects and re-attach automatically; tmux install prompt when it is missing.
 - **Multi-server** — stay connected to several servers at once and switch between them from the side menu.
+- **Deep links**: open `relay://?hostname=<machine>&pid=<pid>&at=<arrival>&cwd=<cwd>` from another app to land in the tmux session of a process on one of your machines.
 - **Settings** — light/dark/system theming, terminal preferences, SSH key management, a biometric app lock, and an about screen.
 - **Privacy** — secrets stay on the device in the OS secure store; no analytics or telemetry.
 
@@ -81,6 +82,17 @@ The detail behind the [README](../../README.md) feature list — settings, edge 
   - tmux only flags a bell in a window nobody is viewing, and the flag shows up 1 to 3 s late. A second bell does not re-trigger until the window is selected.
   - The dots stay steady when the system asks for reduced motion.
 - A **Dot legend** row sits under the session list, collapsed to one line. Tapping it expands the ring and fill meanings above, each with a sample dot, and tapping again hides it.
+
+## Deep links
+
+Another app can bring Relay straight to a tmux session with a link of the form `relay://?hostname=<machine>&pid=<pid>&at=<arrival>&cwd=<cwd>`, for example a notification about a finished agent session. The link has four parameters, all URL-encoded:
+
+- `hostname` (required): the OS hostname of the machine the session runs on, as `hostname` prints it there. Relay matches it to an instance: first by the hostname it learned when that instance last connected, else by the instance's host, else by the instance's name, each without regard to case. When several match, the active instance wins and then the first in name order.
+- `pid` (optional): the process id of the session's process on that machine. Relay opens the tmux session whose pane holds that process.
+- `at` (optional): added by the sender on every open, so a repeated press is a new arrival; Relay does not use its value. It comes before `cwd` because everything after a folder path expo-router cannot read is lost.
+- `cwd` (optional): the working directory of the session. Without a `pid` it is the locator, and Relay opens the most recently used session in that folder.
+
+Relay opens the instance when it is not connected yet (a first connection still asks you to accept its host key) and switches to the session. When the connection fails, the link waits: reconnect that instance, and Relay opens the session once it is connected. When a `pid` is gone but a session is in that folder, Relay says so and opens that one; when nothing matches, it says so and leaves you on the instance's last session. When no instance is that machine, Relay says so: open that machine as an instance once so Relay learns its name, or rename an instance to the hostname. A folder path that contains `+`, `&` or `#`, or a `%` followed by two hex digits, cannot be matched by the folder fallback, because expo-router decodes query values twice; the pid locator is unaffected.
 
 ## Settings
 

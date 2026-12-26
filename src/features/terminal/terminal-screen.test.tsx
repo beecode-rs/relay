@@ -7,18 +7,27 @@ import type { AppStateStatus, EmitterSubscription, KeyboardEvent, ViewStyle } fr
 
 import { constant } from '@/constants/constant';
 import { TerminalPreferenceProvider } from '@/components/terminal-preference-context';
+import { focusLinkUtil } from '@/features/terminal/focus-link-util';
+import type { FocusLink, FocusLinkParams } from '@/features/terminal/focus-link-util';
 import { TerminalScreen, screenBottomInsetOf } from '@/features/terminal/terminal-screen';
-import type { TerminalScreenRegistry, TerminalScreenRegistryEntry, TerminalScreenSession } from '@/features/terminal/terminal-screen';
+import type {
+  ConnectOptionsLoader,
+  ServerProfileRemover,
+  TerminalScreenRegistry,
+  TerminalScreenRegistryEntry,
+  TerminalScreenSession,
+} from '@/features/terminal/terminal-screen';
 
 import type { TerminalPreferenceStorage } from '@/services/terminal/terminal-preference';
 import { serverConnectOptions } from '@/services/connection/connect-options';
 import type { ServerLastSessionStore } from '@/services/connection/server-last-session-store';
+import type { ServerHostnameStore } from '@/services/connection/server-hostname-store';
 import type { ActiveServerStore } from '@/services/connection/active-server-store';
 import type { TerminalMousePosition } from '@/services/terminal/key-sequences';
 import type { TerminalSnapshot } from '@/services/terminal/terminal-serializer';
 import type { TmuxPaneDocument } from '@/services/terminal/tmux-pane-document';
 import type { TmuxSessionStatus } from '@/services/terminal/tmux-session-status';
-import type { TerminalSessionState } from '@/services/terminal/terminal-session';
+import type { TerminalSessionState, TmuxSessionLocateResult } from '@/services/terminal/terminal-session';
 import type { SshConnectOptions } from '@/services/terminal/ssh-terminal-types';
 
 jest.mock('expo-clipboard', () => {
@@ -120,6 +129,7 @@ type FakeSession = TerminalScreenSession & {
   killedTmuxSessions: string[];
   listRemoteDirectoriesCalls: { path: string }[];
   listTmuxSessionsCalls: number;
+  locateTmuxSessionCalls: { cwd?: string; pid?: number }[];
   paneDocument: TmuxPaneDocument | null;
   pollTmuxSessionStatusesCalls: { isDisplayed: boolean }[];
   readTmuxSessionsCalls: number;
@@ -132,6 +142,7 @@ type FakeSession = TerminalScreenSession & {
   started: SshConnectOptions[];
   tmuxCurrentSessionName: string | null;
   tmuxListError: string | null;
+  tmuxLocateResult: TmuxSessionLocateResult;
   tmuxSessions: string[];
   verifyConnectionCalls: number;
   writes: string[];
@@ -294,6 +305,15 @@ const createFakeSession = (
         currentSessionName: this.tmuxCurrentSessionName,
         sessionNames: this.tmuxSessions,
       };
+    },
+    // The real TerminalSession.locateTmuxSession() answers from the remote
+    // process table; a test says what it found.
+    locateTmuxSessionCalls: [],
+    tmuxLocateResult: { kind: 'not-found' } as TmuxSessionLocateResult,
+    async locateTmuxSession(params: { cwd?: string; pid?: number }) {
+      this.locateTmuxSessionCalls.push(params);
+
+      return this.tmuxLocateResult;
     },
     pollTmuxSessionStatusesCalls: [],
     tmuxStatuses: null,
@@ -2904,5 +2924,1736 @@ describe('TerminalScreen selection', () => {
       expect(Clipboard.setStringAsync).toHaveBeenCalledWith('red');
     });
     expect(session.captureTmuxPaneCalls).toBe(0);
+  });
+});
+
+describe('TerminalScreen focus link', () => {
+  const PROFILE_B = 'profile-2';
+  const CONNECT_OPTIONS_B: SshConnectOptions = { ...CONNECT_OPTIONS, host: 'beta.example.com', label: 'beta' };
+  const SAVED_PROFILES = [
+    { host: 'example.com', id: PROFILE_ID, label: 'example.com', remotePath: undefined },
+    { host: 'beta.example.com', id: PROFILE_B, label: 'beta', remotePath: undefined },
+  ];
+  const CONNECT_OPTIONS_BY_ID: Record<string, SshConnectOptions> = {
+    [PROFILE_ID]: CONNECT_OPTIONS,
+    [PROFILE_B]: CONNECT_OPTIONS_B,
+  };
+  // What the sender hands over for one press of
+  // relay://?hostname=MBP.local&pid=4242&cwd=/home/milos/code/app, with the
+  // timestamp it adds on every open. A later press carries a later timestamp.
+  const toPress = (params: Omit<FocusLinkParams, 'at'>, at = '1700000000000'): FocusLink => {
+    return focusLinkUtil.parse({ ...params, at });
+  };
+  const PID_LINK_PARAMS = { cwd: '/home/milos/code/app', hostname: 'MBP.local', pid: '4242' };
+  const PID_LINK = toPress(PID_LINK_PARAMS);
+  const CWD_LINK = toPress({ cwd: '/home/milos/code/app', hostname: 'mbp.local' });
+  const MACHINE_LINK = toPress({ hostname: 'mbp.local' });
+
+  // One session per profile. A profile joins the registry through ensureStarted,
+  // the way a saved-but-not-connected instance does. Like the real registry, it
+  // tells its listeners when an instance joins or leaves.
+  const createFocusRegistry = (sessionsByProfileId: Record<string, FakeSession>): TerminalScreenRegistry => {
+    const entries = new Map<string, TerminalScreenRegistryEntry>();
+    const listeners = new Set<() => void>();
+    const notify = (): void => {
+      listeners.forEach((listener) => {
+        listener();
+      });
+    };
+    return {
+      list: () => {
+        return [...entries.values()];
+      },
+      find: (profileId) => {
+        return entries.get(profileId) ?? null;
+      },
+      async ensureStarted({ connectOptions, profileId }) {
+        const session = sessionsByProfileId[profileId];
+        if (session === undefined) {
+          throw new Error(`unknown profile ${profileId}`);
+        }
+        const entry = entries.get(profileId) ?? { connectOptions, profileId, session };
+        const hasJoined = entries.has(profileId);
+        entries.set(profileId, entry);
+        if (!hasJoined) {
+          notify();
+        }
+        if (!session.isActiveFor(connectOptions)) {
+          await session.start(connectOptions);
+        }
+
+        return entry;
+      },
+      disconnect(profileId) {
+        sessionsByProfileId[profileId]?.end();
+        if (entries.delete(profileId)) {
+          notify();
+        }
+      },
+      subscribe(listener) {
+        listeners.add(listener);
+
+        return () => {
+          listeners.delete(listener);
+        };
+      },
+    };
+  };
+
+  const createHostnameStore = (hostnamesByProfileId: Record<string, string>): ServerHostnameStore => {
+    return {
+      async clear({ id }) {
+        delete hostnamesByProfileId[id];
+      },
+      async find({ id }) {
+        return hostnamesByProfileId[id] ?? null;
+      },
+      async save({ hostname, id }) {
+        hostnamesByProfileId[id] = hostname;
+      },
+    };
+  };
+
+  const createGate = (): { promise: Promise<void>; release: () => void } => {
+    const gate: { release: () => void } = {
+      release: () => {
+        return undefined;
+      },
+    };
+    const promise = new Promise<void>((resolve) => {
+      gate.release = resolve;
+    });
+
+    return { promise, release: gate.release };
+  };
+
+  const createFocusSetup = (params: { sessionA?: FakeSession; sessionB?: FakeSession } = {}) => {
+    const sessionA = params.sessionA ?? createFakeSession();
+    const sessionB = params.sessionB ?? createFakeSession();
+
+    return {
+      registry: createFocusRegistry({ [PROFILE_ID]: sessionA, [PROFILE_B]: sessionB }),
+      sessionA,
+      sessionB,
+    };
+  };
+
+  type FocusSetup = ReturnType<typeof createFocusSetup>;
+
+  type HeldRead = { readCount: () => number; release: () => void };
+
+  type HeldSwitch = { attempts: () => number; release: () => void };
+
+  type FocusHarness = Awaited<ReturnType<typeof render>> & {
+    focusProps: Partial<ScreenProps>;
+    sessionNamesById: Map<string, string>;
+  };
+
+  // The instance `beta` has the hostname mbp.local, so the links above open it.
+  const renderFocusScreen = async (params: {
+    focusLink?: FocusLink;
+    loadConnectOptions?: ConnectOptionsLoader;
+    removeProfile?: ServerProfileRemover;
+    setup: FocusSetup;
+  }): Promise<FocusHarness> => {
+    const { sessionNamesById, store } = createLastSessionStore();
+    const focusProps: Partial<ScreenProps> = {
+      activeServerStore: createActiveServerStore(PROFILE_ID).store,
+      hostnameStore: createHostnameStore({ [PROFILE_B]: 'mbp.local' }),
+      lastSessionStore: store,
+      listProfiles: async () => {
+        return [...SAVED_PROFILES];
+      },
+      loadConnectOptions: params.loadConnectOptions ?? (async ({ id }) => {
+        return CONNECT_OPTIONS_BY_ID[id] ?? null;
+      }),
+      registry: params.setup.registry,
+      removeProfile: params.removeProfile ?? (async () => {
+        return undefined;
+      }),
+    };
+    const renderResult = await render(<TerminalScreen {...focusProps} focusLink={params.focusLink} />);
+
+    return { ...renderResult, focusProps, sessionNamesById };
+  };
+
+  const emitState = async (session: FakeSession, state: TerminalSessionState): Promise<void> => {
+    await act(async () => {
+      session.emitState(state);
+    });
+  };
+
+  // Every step of a link's run is a resolved promise away, so one macrotask
+  // later nothing of it is still pending: what has not happened by now will not.
+  const drainMicrotasks = async (): Promise<void> => {
+    await act(async () => {
+      await new Promise<void>((resolve) => {
+        setTimeout(resolve, 0);
+      });
+    });
+  };
+
+  // Holds the read the link takes after its switch, so a test can land
+  // something else meanwhile. The read before the switch answers at once that
+  // the terminal settled on the previous session; released, the held read
+  // reports the shell on `sessionName`.
+  const holdPostSwitchReads = (session: FakeSession, sessionName: string): HeldRead => {
+    const gate = createGate();
+    const counter = { reads: 0 };
+    const listing = { currentSessionName: sessionName, kind: 'sessions' as const, sessionNames: ['s-01', sessionName] };
+    session.readTmuxSessions = async () => {
+      counter.reads += 1;
+      if (counter.reads > 1) {
+        await gate.promise;
+      }
+
+      return listing;
+    };
+
+    return {
+      readCount: () => {
+        return counter.reads;
+      },
+      release: gate.release,
+    };
+  };
+
+  // Runs PID_LINK to the read that follows its first switch of instance beta,
+  // and holds that read: the read reports the shell on `readSessionName`.
+  const openLinkUpToItsPostSwitchRead = async (params: {
+    readSessionName: string;
+    removeProfile?: ServerProfileRemover;
+    setup: FocusSetup;
+  }): Promise<FocusHarness & { heldRead: HeldRead }> => {
+    const { readSessionName, setup } = params;
+    const { sessionB } = setup;
+    sessionB.tmuxLocateResult = toFoundByPid('work');
+    sessionB.tmuxSessions = ['work', 'play'];
+    const heldRead = holdPostSwitchReads(sessionB, readSessionName);
+    const harness = await renderFocusScreen({ focusLink: PID_LINK, removeProfile: params.removeProfile, setup });
+    await waitFor(() => {
+      expect(screen.getByText('beta')).toBeTruthy();
+    });
+    await emitState(sessionB, { status: 'connected' });
+    await waitFor(() => {
+      expect(sessionB.focusedTmuxSessions).toEqual(['work']);
+      // One read before the switch, answered at once, and the held one after it.
+      expect(heldRead.readCount()).toBe(2);
+    });
+
+    return { ...harness, heldRead };
+  };
+
+  // Steps fake time, so the timers a link waits on fire. For tests that run
+  // under jest.useFakeTimers; promises need no advancing.
+  const advanceFocusTimers = async (ms: number): Promise<void> => {
+    await act(async () => {
+      await jest.advanceTimersByTimeAsync(ms);
+    });
+  };
+
+  // Makes the answer of the n-th switch of `session` wait for a gate, so a
+  // test can land something else while that switch is in flight. The switch
+  // itself is made at once, as a real one is: only its answer arrives late.
+  const holdSwitch = (session: FakeSession, heldSwitchNumber: number): HeldSwitch => {
+    const gate = createGate();
+    const counter = { switches: 0 };
+    const focusTmuxSession = session.focusTmuxSession;
+    session.focusTmuxSession = async (params) => {
+      counter.switches += 1;
+      const isFocused = await focusTmuxSession.call(session, params);
+      if (counter.switches === heldSwitchNumber) {
+        await gate.promise;
+      }
+
+      return isFocused;
+    };
+
+    return {
+      attempts: () => {
+        return counter.switches;
+      },
+      release: gate.release,
+    };
+  };
+
+  const spyOnAlert = (): jest.SpyInstance => {
+    return jest.spyOn(Alert, 'alert').mockImplementation(() => {
+      return undefined;
+    });
+  };
+
+  const toFoundByPid = (sessionName: string): TmuxSessionLocateResult => {
+    return { kind: 'found', matchedBy: 'pid', sessionName };
+  };
+
+  afterEach(() => {
+    jest.restoreAllMocks();
+  });
+
+  it('shows the invalid-link alert once and nothing else', async () => {
+    const alertSpy = spyOnAlert();
+    const setup = createFocusSetup();
+    const invalidLink: FocusLink = { kind: 'invalid', key: 'invalid-1' };
+    const { sessionA, sessionB } = setup;
+    const { focusProps, rerender } = await renderFocusScreen({ focusLink: invalidLink, setup });
+    await waitFor(() => {
+      expect(alertSpy).toHaveBeenCalledTimes(1);
+    });
+    expect(alertSpy).toHaveBeenCalledWith('Invalid link', 'This Relay link is incomplete.');
+
+    await act(async () => {
+      rerender(<TerminalScreen {...focusProps} focusLink={{ kind: 'invalid', key: 'invalid-1' }} />);
+    });
+
+    expect(alertSpy).toHaveBeenCalledTimes(1);
+    expect(sessionA.locateTmuxSessionCalls).toHaveLength(0);
+    expect(sessionB.started).toHaveLength(0);
+  });
+
+  it('alerts when no instance is the hostname and connects nothing for it', async () => {
+    const alertSpy = spyOnAlert();
+    const setup = createFocusSetup();
+    const ensureStartedSpy = jest.spyOn(setup.registry, 'ensureStarted');
+    const unknownMachineLink = focusLinkUtil.parse({ hostname: 'box.local', pid: '4242' });
+    const { sessionA, sessionB } = setup;
+    await renderFocusScreen({ focusLink: unknownMachineLink, setup });
+    await waitFor(() => {
+      expect(alertSpy).toHaveBeenCalledTimes(1);
+    });
+
+    expect(alertSpy).toHaveBeenCalledWith(
+      'No instance for "box.local"',
+      'Open that machine as an instance once so Relay learns its name, or rename an instance to "box.local".'
+    );
+    // Only the launch resolution connected: the remembered instance.
+    expect(ensureStartedSpy).toHaveBeenCalledTimes(1);
+    expect(sessionA.started).toHaveLength(1);
+    expect(sessionB.started).toHaveLength(0);
+    expect(sessionA.locateTmuxSessionCalls).toHaveLength(0);
+  });
+
+  it('starts the matching instance with tmux attached, then locates the session and focuses it', async () => {
+    const alertSpy = spyOnAlert();
+    const setup = createFocusSetup();
+    const ensureStartedSpy = jest.spyOn(setup.registry, 'ensureStarted');
+    const { sessionB } = setup;
+    sessionB.tmuxLocateResult = toFoundByPid('work');
+    sessionB.tmuxSessions = ['work', 'play'];
+    const { sessionNamesById } = await renderFocusScreen({ focusLink: PID_LINK, setup });
+    await waitFor(() => {
+      expect(screen.getByText('beta')).toBeTruthy();
+    });
+
+    // Unlike the drawer's instance row, the link attaches tmux and never detaches it.
+    expect(ensureStartedSpy).toHaveBeenCalledWith({
+      connectOptions: CONNECT_OPTIONS_B,
+      profileId: PROFILE_B,
+      shouldAttachTmux: true,
+    });
+    expect(sessionB.detachedTmuxCount).toBe(0);
+    expect(sessionB.locateTmuxSessionCalls).toHaveLength(0);
+
+    await emitState(sessionB, { status: 'connected' });
+
+    await waitFor(() => {
+      expect(sessionB.focusedTmuxSessions).toEqual(['work']);
+    });
+    expect(sessionB.locateTmuxSessionCalls).toEqual([{ cwd: '/home/milos/code/app', pid: 4242 }]);
+    expect(alertSpy).not.toHaveBeenCalled();
+    await waitFor(() => {
+      expect(screen.getByText('work - beta')).toBeTruthy();
+    });
+    await waitFor(() => {
+      expect(sessionNamesById.get(PROFILE_B)).toBe('work');
+    });
+  });
+
+  it('switches again when a late on-connect attach put the shell back on another session', async () => {
+    const alertSpy = spyOnAlert();
+    const setup = createFocusSetup();
+    const { sessionB } = setup;
+    sessionB.tmuxLocateResult = toFoundByPid('work');
+    // Every read shows the previous session until a second switch was made.
+    sessionB.readTmuxSessions = async () => {
+      const isSwitchedAgain = sessionB.focusedTmuxSessions.length >= 2;
+
+      return {
+        currentSessionName: isSwitchedAgain ? 'work' : 's-01',
+        kind: 'sessions' as const,
+        sessionNames: ['s-01', 'work'],
+      };
+    };
+    const { sessionNamesById } = await renderFocusScreen({ focusLink: PID_LINK, setup });
+    await waitFor(() => {
+      expect(screen.getByText('beta')).toBeTruthy();
+    });
+
+    await emitState(sessionB, { status: 'connected' });
+
+    await waitFor(() => {
+      expect(sessionB.focusedTmuxSessions).toEqual(['work', 'work']);
+    });
+    expect(alertSpy).not.toHaveBeenCalled();
+    await waitFor(() => {
+      expect(screen.getByText('work - beta')).toBeTruthy();
+    });
+    expect(sessionNamesById.get(PROFILE_B)).toBe('work');
+  });
+
+  it('reads the terminal once before the switch, and nothing after it, on a long-connected instance', async () => {
+    const alertSpy = spyOnAlert();
+    const setup = createFocusSetup();
+    const { sessionA } = setup;
+    sessionA.tmuxLocateResult = toFoundByPid('work');
+    const { focusProps, rerender, sessionNamesById } = await renderFocusScreen({ setup });
+    await waitFor(() => {
+      expect(sessionA.started).toHaveLength(1);
+    });
+    await emitState(sessionA, { status: 'connected' });
+    await waitFor(() => {
+      expect(screen.getByText('example.com')).toBeTruthy();
+    });
+    const listCallsBeforeLink = sessionA.listTmuxSessionsCalls;
+    const readCallsBeforeLink = sessionA.readTmuxSessionsCalls;
+    const switchTrace = { readCallsAtSwitch: -1 };
+    const focusTmuxSession = sessionA.focusTmuxSession;
+    sessionA.focusTmuxSession = async (params) => {
+      switchTrace.readCallsAtSwitch = sessionA.readTmuxSessionsCalls;
+
+      return focusTmuxSession.call(sessionA, params);
+    };
+    // The remembered instance has learned the machine's hostname meanwhile.
+    const hostnameStore = focusProps.hostnameStore as ServerHostnameStore;
+    await hostnameStore.save({ hostname: 'mbp.local', id: PROFILE_ID });
+    const linkToRunning = focusLinkUtil.parse({ cwd: '/home/milos/code/app', hostname: 'mbp.local', pid: '4242' });
+
+    await act(async () => {
+      rerender(<TerminalScreen {...focusProps} focusLink={linkToRunning} />);
+    });
+    await waitFor(() => {
+      expect(sessionA.focusedTmuxSessions).toEqual(['work']);
+    });
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    expect(sessionA.locateTmuxSessionCalls).toEqual([{ cwd: '/home/milos/code/app', pid: 4242 }]);
+    // One read, answered at once, and it comes before the switch: an instance
+    // that connected a moment ago is not to be told from this one by its age.
+    expect(switchTrace.readCallsAtSwitch).toBe(readCallsBeforeLink + 1);
+    expect(sessionA.readTmuxSessionsCalls).toBe(readCallsBeforeLink + 1);
+    expect(sessionA.listTmuxSessionsCalls).toBe(listCallsBeforeLink);
+    expect(alertSpy).not.toHaveBeenCalled();
+    // The switch still counts: the session is the current and the remembered one.
+    await waitFor(() => {
+      expect(screen.getByText('work - example.com')).toBeTruthy();
+    });
+    expect(sessionNamesById.get(PROFILE_ID)).toBe('work');
+  });
+
+  it('waits for the host key to be accepted before looking for the session', async () => {
+    const alertSpy = spyOnAlert();
+    const setup = createFocusSetup();
+    const { sessionB } = setup;
+    sessionB.tmuxLocateResult = toFoundByPid('work');
+    await renderFocusScreen({ focusLink: PID_LINK, setup });
+    await waitFor(() => {
+      expect(screen.getByText('beta')).toBeTruthy();
+    });
+
+    await emitState(sessionB, {
+      pendingHostKey: { fingerprint: 'SHA256:abc', hostKeyLine: 'beta.example.com ssh-ed25519 KEY' },
+      status: 'host-key-unknown',
+    });
+
+    expect(sessionB.locateTmuxSessionCalls).toHaveLength(0);
+    expect(screen.getByText('Host key is unknown')).toBeTruthy();
+
+    await emitState(sessionB, { status: 'connecting' });
+    await emitState(sessionB, { status: 'connected' });
+
+    await waitFor(() => {
+      expect(sessionB.focusedTmuxSessions).toEqual(['work']);
+    });
+    expect(alertSpy).not.toHaveBeenCalled();
+  });
+
+  it('parks the link on a connection that already failed, and completes it when a reconnect succeeds', async () => {
+    const alertSpy = spyOnAlert();
+    // The real start() resolves once the connect attempt is over: a failed one
+    // has left the session in error before the link parks on it, and so does
+    // the restart this fake answers with.
+    const setup = createFocusSetup({ sessionB: createFakeSession('error') });
+    const { sessionB } = setup;
+    sessionB.tmuxLocateResult = toFoundByPid('work');
+    await renderFocusScreen({ focusLink: PID_LINK, setup });
+    await waitFor(() => {
+      expect(screen.getByText('beta')).toBeTruthy();
+    });
+    await drainMicrotasks();
+
+    // Parked: nothing is looked for and nothing is said.
+    expect(sessionB.locateTmuxSessionCalls).toHaveLength(0);
+    expect(sessionB.status).toBe('error');
+    expect(alertSpy).not.toHaveBeenCalled();
+
+    await emitState(sessionB, { status: 'connecting' });
+    expect(sessionB.locateTmuxSessionCalls).toHaveLength(0);
+    await emitState(sessionB, { status: 'connected' });
+
+    await waitFor(() => {
+      expect(sessionB.focusedTmuxSessions).toEqual(['work']);
+    });
+    expect(sessionB.locateTmuxSessionCalls).toEqual([{ cwd: '/home/milos/code/app', pid: 4242 }]);
+    expect(alertSpy).not.toHaveBeenCalled();
+  });
+
+  it('parks the link on a connection that fails while it waits, until a reconnect succeeds', async () => {
+    const alertSpy = spyOnAlert();
+    const setup = createFocusSetup();
+    const { sessionB } = setup;
+    sessionB.tmuxLocateResult = toFoundByPid('work');
+    await renderFocusScreen({ focusLink: PID_LINK, setup });
+    await waitFor(() => {
+      expect(screen.getByText('beta')).toBeTruthy();
+    });
+
+    await emitState(sessionB, { error: { code: 'ECONNREFUSED', message: 'Connection refused' }, status: 'error' });
+    await emitState(sessionB, { status: 'connecting' });
+    expect(sessionB.locateTmuxSessionCalls).toHaveLength(0);
+    await emitState(sessionB, { status: 'connected' });
+
+    await waitFor(() => {
+      expect(sessionB.focusedTmuxSessions).toEqual(['work']);
+    });
+    expect(alertSpy).not.toHaveBeenCalled();
+  });
+
+  it('tells when no tmux session holds the pid and stays on the last session', async () => {
+    const alertSpy = spyOnAlert();
+    const setup = createFocusSetup();
+    const { sessionB } = setup;
+    await renderFocusScreen({ focusLink: PID_LINK, setup });
+    await waitFor(() => {
+      expect(screen.getByText('beta')).toBeTruthy();
+    });
+
+    await emitState(sessionB, { status: 'connected' });
+
+    await waitFor(() => {
+      expect(alertSpy).toHaveBeenCalledTimes(1);
+    });
+    expect(alertSpy).toHaveBeenCalledWith(
+      'Session not found',
+      'No tmux session on beta holds process 4242. Showing the last session instead.'
+    );
+    expect(sessionB.locateTmuxSessionCalls).toEqual([{ cwd: '/home/milos/code/app', pid: 4242 }]);
+    expect(sessionB.focusedTmuxSessions).toHaveLength(0);
+  });
+
+  it('names the folder when no tmux session is in it and the link has no pid', async () => {
+    const alertSpy = spyOnAlert();
+    const setup = createFocusSetup();
+    const { sessionB } = setup;
+    await renderFocusScreen({ focusLink: CWD_LINK, setup });
+    await waitFor(() => {
+      expect(screen.getByText('beta')).toBeTruthy();
+    });
+
+    await emitState(sessionB, { status: 'connected' });
+
+    await waitFor(() => {
+      expect(alertSpy).toHaveBeenCalledTimes(1);
+    });
+    expect(alertSpy).toHaveBeenCalledWith(
+      'Session not found',
+      'No tmux session on beta is in /home/milos/code/app. Showing the last session instead.'
+    );
+    expect(sessionB.locateTmuxSessionCalls).toEqual([{ cwd: '/home/milos/code/app', pid: undefined }]);
+    expect(sessionB.focusedTmuxSessions).toHaveLength(0);
+  });
+
+  it('tells before opening a session that only the folder fallback found for a pid', async () => {
+    const alertSpy = spyOnAlert();
+    const setup = createFocusSetup();
+    const { sessionB } = setup;
+    sessionB.tmuxLocateResult = { kind: 'found', matchedBy: 'cwd', sessionName: 'work' };
+    await renderFocusScreen({ focusLink: PID_LINK, setup });
+    await waitFor(() => {
+      expect(screen.getByText('beta')).toBeTruthy();
+    });
+
+    await emitState(sessionB, { status: 'connected' });
+
+    await waitFor(() => {
+      expect(alertSpy).toHaveBeenCalledTimes(1);
+    });
+    expect(alertSpy.mock.calls[0]?.slice(0, 2)).toEqual([
+      'Located by folder',
+      'No tmux session holds process 4242. Opening work, the most recent one in /home/milos/code/app.',
+    ]);
+    // Said before the session opens: the switch waits for the acknowledgement.
+    expect(sessionB.focusedTmuxSessions).toHaveLength(0);
+
+    await act(async () => {
+      alertSpy.mock.calls[0]?.[2]?.[0]?.onPress?.();
+    });
+
+    expect(sessionB.focusedTmuxSessions).toEqual(['work']);
+  });
+
+  it('opens a session the folder names for a pid-less link without asking', async () => {
+    const alertSpy = spyOnAlert();
+    const setup = createFocusSetup();
+    const { sessionB } = setup;
+    sessionB.tmuxLocateResult = { kind: 'found', matchedBy: 'cwd', sessionName: 'work' };
+    await renderFocusScreen({ focusLink: CWD_LINK, setup });
+    await waitFor(() => {
+      expect(screen.getByText('beta')).toBeTruthy();
+    });
+
+    await emitState(sessionB, { status: 'connected' });
+
+    await waitFor(() => {
+      expect(sessionB.focusedTmuxSessions).toEqual(['work']);
+    });
+    expect(alertSpy).not.toHaveBeenCalled();
+  });
+
+  it('opens the instance of a link that names only the machine, without looking for a session', async () => {
+    const alertSpy = spyOnAlert();
+    const setup = createFocusSetup();
+    const { sessionB } = setup;
+    await renderFocusScreen({ focusLink: MACHINE_LINK, setup });
+    await waitFor(() => {
+      expect(screen.getByText('beta')).toBeTruthy();
+    });
+
+    await emitState(sessionB, { status: 'connected' });
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    expect(sessionB.locateTmuxSessionCalls).toHaveLength(0);
+    expect(sessionB.focusedTmuxSessions).toHaveLength(0);
+    expect(alertSpy).not.toHaveBeenCalled();
+  });
+
+  it('handles a link once, also when the same timestamp is handed over again and after a reconnect', async () => {
+    const alertSpy = spyOnAlert();
+    const setup = createFocusSetup();
+    const { sessionB } = setup;
+    sessionB.tmuxLocateResult = toFoundByPid('work');
+    const { focusProps, rerender } = await renderFocusScreen({ focusLink: PID_LINK, setup });
+    await emitState(sessionB, { status: 'connected' });
+    await waitFor(() => {
+      expect(sessionB.focusedTmuxSessions).toEqual(['work']);
+    });
+
+    // The route hands over a new object for the same link, and the session reports `connected` again.
+    const sameLinkAgain = toPress(PID_LINK_PARAMS);
+    await act(async () => {
+      rerender(<TerminalScreen {...focusProps} focusLink={sameLinkAgain} />);
+    });
+    await emitState(sessionB, { status: 'connected' });
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    expect(sessionB.locateTmuxSessionCalls).toHaveLength(1);
+    expect(sessionB.focusedTmuxSessions).toEqual(['work']);
+    expect(alertSpy).not.toHaveBeenCalled();
+  });
+
+  it('handles a link that arrives while the screen is open', async () => {
+    const alertSpy = spyOnAlert();
+    const setup = createFocusSetup();
+    const { sessionB } = setup;
+    sessionB.tmuxLocateResult = toFoundByPid('work');
+    const { focusProps, rerender } = await renderFocusScreen({ setup });
+    await waitFor(() => {
+      expect(screen.getByText('example.com')).toBeTruthy();
+    });
+    // The drawer is open when the link arrives, as a selection from it would find it.
+    await fireEvent.press(screen.getByRole('button', { name: 'Instances' }));
+    await waitFor(() => {
+      expect(screen.getByTestId('servers-drawer')).toBeTruthy();
+    });
+
+    await act(async () => {
+      rerender(<TerminalScreen {...focusProps} focusLink={PID_LINK} />);
+    });
+    await waitFor(() => {
+      expect(screen.queryByTestId('servers-drawer')).toBeNull();
+    });
+    await waitFor(() => {
+      expect(screen.getByText('beta')).toBeTruthy();
+    });
+    await emitState(sessionB, { status: 'connected' });
+
+    await waitFor(() => {
+      expect(sessionB.focusedTmuxSessions).toEqual(['work']);
+    });
+    expect(alertSpy).not.toHaveBeenCalled();
+  });
+
+  it('drops a link still waiting for its connection when a later link arrives', async () => {
+    const alertSpy = spyOnAlert();
+    const setup = createFocusSetup();
+    const { sessionA, sessionB } = setup;
+    sessionA.tmuxLocateResult = toFoundByPid('alpha work');
+    sessionB.tmuxLocateResult = toFoundByPid('beta work');
+    const { focusProps, rerender } = await renderFocusScreen({ focusLink: PID_LINK, setup });
+    await waitFor(() => {
+      expect(screen.getByText('beta')).toBeTruthy();
+    });
+
+    // The remembered instance is still connecting; a second link names it.
+    const alphaLink = focusLinkUtil.parse({ hostname: 'example.com', pid: '7' });
+    await act(async () => {
+      rerender(<TerminalScreen {...focusProps} focusLink={alphaLink} />);
+    });
+    await emitState(sessionB, { status: 'connected' });
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    expect(sessionB.locateTmuxSessionCalls).toHaveLength(0);
+    await emitState(sessionA, { status: 'connected' });
+    await waitFor(() => {
+      expect(sessionA.focusedTmuxSessions).toEqual(['alpha work']);
+    });
+    expect(sessionA.locateTmuxSessionCalls).toEqual([{ pid: 7 }]);
+    expect(alertSpy).not.toHaveBeenCalled();
+  });
+
+  it('takes a pending link with it when the screen unmounts', async () => {
+    const alertSpy = spyOnAlert();
+    const setup = createFocusSetup();
+    const { sessionB } = setup;
+    sessionB.tmuxLocateResult = toFoundByPid('work');
+    const { unmount } = await renderFocusScreen({ focusLink: PID_LINK, setup });
+    await waitFor(() => {
+      expect(screen.getByText('beta')).toBeTruthy();
+    });
+
+    await act(async () => {
+      unmount();
+    });
+    await emitState(sessionB, { status: 'connected' });
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    expect(sessionB.locateTmuxSessionCalls).toHaveLength(0);
+    expect(alertSpy).not.toHaveBeenCalled();
+  });
+
+  it('keeps the instance of the link when the launch resolution finishes after it', async () => {
+    const alertSpy = spyOnAlert();
+    const gate = createGate();
+    const sessionA = createFakeSession();
+    // The remembered instance takes its time to connect.
+    sessionA.start = async () => {
+      await gate.promise;
+    };
+    const setup = createFocusSetup({ sessionA });
+    const { sessionB } = setup;
+    sessionB.tmuxLocateResult = toFoundByPid('work');
+    await renderFocusScreen({ focusLink: PID_LINK, setup });
+    await waitFor(() => {
+      expect(screen.getByText('beta')).toBeTruthy();
+    });
+    expect(screen.getByTestId('terminal-screen')).toBeTruthy();
+
+    await act(async () => {
+      gate.release();
+    });
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    expect(screen.queryByText('example.com')).toBeNull();
+    expect(screen.getByText('beta')).toBeTruthy();
+    expect(alertSpy).not.toHaveBeenCalled();
+  });
+
+  it('focuses again when the same link arrives with a new timestamp', async () => {
+    const alertSpy = spyOnAlert();
+    const setup = createFocusSetup();
+    const { sessionB } = setup;
+    sessionB.tmuxLocateResult = toFoundByPid('work');
+    const { focusProps, rerender } = await renderFocusScreen({ focusLink: PID_LINK, setup });
+    await emitState(sessionB, { status: 'connected' });
+    await waitFor(() => {
+      expect(sessionB.focusedTmuxSessions).toEqual(['work']);
+    });
+
+    // The same target, pressed again: every parameter as before but the timestamp.
+    await act(async () => {
+      rerender(<TerminalScreen {...focusProps} focusLink={toPress(PID_LINK_PARAMS, '1700000000001')} />);
+    });
+
+    await waitFor(() => {
+      expect(sessionB.focusedTmuxSessions).toEqual(['work', 'work']);
+    });
+    expect(sessionB.locateTmuxSessionCalls).toHaveLength(2);
+    expect(alertSpy).not.toHaveBeenCalled();
+  });
+
+  it('tells when the session cannot be located, with the reason the lookup gave', async () => {
+    const alertSpy = spyOnAlert();
+    const setup = createFocusSetup();
+    const { sessionB } = setup;
+    const reason = 'Could not locate the tmux session: the remote script exited with code 1';
+    sessionB.tmuxLocateResult = { kind: 'error', message: reason };
+    await renderFocusScreen({ focusLink: PID_LINK, setup });
+    await waitFor(() => {
+      expect(screen.getByText('beta')).toBeTruthy();
+    });
+
+    await emitState(sessionB, { status: 'connected' });
+
+    await waitFor(() => {
+      expect(alertSpy).toHaveBeenCalledTimes(1);
+    });
+    expect(alertSpy).toHaveBeenCalledWith('Could not locate the session', reason, [{ text: 'OK' }]);
+    expect(sessionB.focusedTmuxSessions).toHaveLength(0);
+  });
+
+  it('tells when the instance has no credential Relay can use, and connects nothing for it', async () => {
+    const alertSpy = spyOnAlert();
+    const setup = createFocusSetup();
+    const { sessionA, sessionB } = setup;
+    const loaderWithoutSecrets: ConnectOptionsLoader = async ({ id }) => {
+      return id === PROFILE_B ? null : (CONNECT_OPTIONS_BY_ID[id] ?? null);
+    };
+    await renderFocusScreen({ focusLink: PID_LINK, loadConnectOptions: loaderWithoutSecrets, setup });
+    await waitFor(() => {
+      expect(alertSpy).toHaveBeenCalledTimes(1);
+    });
+
+    expect(alertSpy).toHaveBeenCalledWith(
+      'Cannot connect',
+      'The instance "beta" has no password or key Relay can use. Edit the instance to set one.',
+      [{ text: 'OK' }]
+    );
+    expect(sessionB.started).toHaveLength(0);
+    expect(sessionB.locateTmuxSessionCalls).toHaveLength(0);
+    expect(screen.queryByText('beta')).toBeNull();
+    // The launch resolution is not affected: the remembered instance still connects.
+    expect(sessionA.started).toHaveLength(1);
+  });
+
+  it('stays silent when the instance cannot be started for another reason', async () => {
+    const alertSpy = spyOnAlert();
+    const setup = createFocusSetup();
+    const { sessionB } = setup;
+    const ensureStarted = setup.registry.ensureStarted;
+    setup.registry.ensureStarted = async (params) => {
+      if (params.profileId === PROFILE_B) {
+        throw new Error('the server refused the channel');
+      }
+
+      return ensureStarted(params);
+    };
+    await renderFocusScreen({ focusLink: PID_LINK, setup });
+    await drainMicrotasks();
+
+    expect(alertSpy).not.toHaveBeenCalled();
+    expect(sessionB.started).toHaveLength(0);
+    expect(screen.queryByText('beta')).toBeNull();
+  });
+
+  it('drops a link parked on a failed connection when a newer link arrives', async () => {
+    const alertSpy = spyOnAlert();
+    const setup = createFocusSetup({ sessionB: createFakeSession('error') });
+    const { sessionA, sessionB } = setup;
+    sessionA.tmuxLocateResult = toFoundByPid('alpha work');
+    sessionB.tmuxLocateResult = toFoundByPid('beta work');
+    const { focusProps, rerender } = await renderFocusScreen({ focusLink: PID_LINK, setup });
+    await waitFor(() => {
+      expect(screen.getByText('beta')).toBeTruthy();
+    });
+
+    // A newer link names the other instance, by the name it was saved under.
+    const newerLink = toPress({ hostname: 'example.com', pid: '7' }, '1700000000001');
+    await act(async () => {
+      rerender(<TerminalScreen {...focusProps} focusLink={newerLink} />);
+    });
+    await waitFor(() => {
+      expect(screen.getByText('example.com')).toBeTruthy();
+    });
+    await emitState(sessionB, { status: 'connected' });
+    await drainMicrotasks();
+
+    // The parked link is gone: its instance connects and nothing is looked for.
+    expect(sessionB.locateTmuxSessionCalls).toHaveLength(0);
+    await emitState(sessionA, { status: 'connected' });
+    await waitFor(() => {
+      expect(sessionA.focusedTmuxSessions).toEqual(['alpha work']);
+    });
+    expect(alertSpy).not.toHaveBeenCalled();
+  });
+
+  it('stops waiting when the session closes, which a reconnect would not reach', async () => {
+    const alertSpy = spyOnAlert();
+    const setup = createFocusSetup();
+    const { sessionB } = setup;
+    sessionB.tmuxLocateResult = toFoundByPid('work');
+    await renderFocusScreen({ focusLink: PID_LINK, setup });
+    await waitFor(() => {
+      expect(screen.getByText('beta')).toBeTruthy();
+    });
+
+    await emitState(sessionB, { status: 'closed' });
+    await emitState(sessionB, { status: 'connecting' });
+    await emitState(sessionB, { status: 'connected' });
+    await drainMicrotasks();
+
+    expect(sessionB.locateTmuxSessionCalls).toHaveLength(0);
+    expect(sessionB.focusedTmuxSessions).toHaveLength(0);
+    expect(alertSpy).not.toHaveBeenCalled();
+  });
+
+  it('restarts once an instance whose connection failed earlier, and parks when that fails too', async () => {
+    const alertSpy = spyOnAlert();
+    // The instance sits in the registry with a failed connection from before the link.
+    const sessionB = createFakeSession('error', CONNECT_OPTIONS_B);
+    const setup = createFocusSetup({ sessionB });
+    const ensureStartedSpy = jest.spyOn(setup.registry, 'ensureStarted');
+    await setup.registry.ensureStarted({ connectOptions: CONNECT_OPTIONS_B, profileId: PROFILE_B });
+    sessionB.tmuxLocateResult = toFoundByPid('work');
+    await renderFocusScreen({ focusLink: PID_LINK, setup });
+    await waitFor(() => {
+      expect(screen.getByText('beta')).toBeTruthy();
+    });
+    await drainMicrotasks();
+
+    // Started once more, the way Reconnect starts it. This fake's attempt
+    // fails too, so the link parks on it.
+    const startsOfBeta = ensureStartedSpy.mock.calls.filter(([params]) => {
+      return params.profileId === PROFILE_B;
+    });
+    expect(startsOfBeta).toHaveLength(2);
+    expect(startsOfBeta[1]?.[0]).toEqual({
+      connectOptions: CONNECT_OPTIONS_B,
+      profileId: PROFILE_B,
+      shouldAttachTmux: true,
+    });
+    expect(sessionB.started).toHaveLength(2);
+    expect(sessionB.locateTmuxSessionCalls).toHaveLength(0);
+    expect(alertSpy).not.toHaveBeenCalled();
+
+    await emitState(sessionB, { status: 'connecting' });
+    await emitState(sessionB, { status: 'connected' });
+
+    await waitFor(() => {
+      expect(sessionB.focusedTmuxSessions).toEqual(['work']);
+    });
+  });
+
+  it('tells when the session cannot be switched to', async () => {
+    const alertSpy = spyOnAlert();
+    const setup = createFocusSetup();
+    const { sessionB } = setup;
+    sessionB.tmuxLocateResult = toFoundByPid('work');
+    // The switch is attempted and refused, as it is while a foreground program runs.
+    const switchAttempts: string[] = [];
+    sessionB.focusTmuxSession = async (params) => {
+      switchAttempts.push(params.sessionName);
+
+      return false;
+    };
+    const { sessionNamesById } = await renderFocusScreen({ focusLink: PID_LINK, setup });
+    await waitFor(() => {
+      expect(screen.getByText('beta')).toBeTruthy();
+    });
+
+    await emitState(sessionB, { status: 'connected' });
+
+    await waitFor(() => {
+      expect(alertSpy).toHaveBeenCalledTimes(1);
+    });
+    expect(alertSpy).toHaveBeenCalledWith(
+      'Could not switch session',
+      'Relay could not switch to work. Try again from the session list.',
+      [{ text: 'OK' }]
+    );
+    expect(switchAttempts).toEqual(['work']);
+    await drainMicrotasks();
+
+    // Nothing was switched, so nothing was made current or remembered.
+    expect(screen.queryByText('work - beta')).toBeNull();
+    expect(sessionNamesById.has(PROFILE_B)).toBe(false);
+  });
+
+  it('reads the post-switch state without cancelling the on-connect listing', async () => {
+    const alertSpy = spyOnAlert();
+    const setup = createFocusSetup();
+    const { sessionB } = setup;
+    sessionB.tmuxLocateResult = toFoundByPid('work');
+    sessionB.tmuxSessions = ['work', 'play'];
+    sessionB.tmuxCurrentSessionName = 'work';
+    // The real listTmuxSessions(): a newer call cancels an older one in flight,
+    // which then answers an empty listing.
+    const listingGate = createGate();
+    const listingCalls = { count: 0 };
+    sessionB.listTmuxSessions = async () => {
+      listingCalls.count += 1;
+      const ownCall = listingCalls.count;
+      await listingGate.promise;
+      if (ownCall !== listingCalls.count) {
+        return { currentSessionName: null, kind: 'sessions' as const, sessionNames: [] };
+      }
+
+      return {
+        currentSessionName: sessionB.tmuxCurrentSessionName,
+        kind: 'sessions' as const,
+        sessionNames: sessionB.tmuxSessions,
+      };
+    };
+    const { sessionNamesById } = await renderFocusScreen({ focusLink: PID_LINK, setup });
+    await waitFor(() => {
+      expect(screen.getByText('beta')).toBeTruthy();
+    });
+
+    await emitState(sessionB, { status: 'connected' });
+
+    await waitFor(() => {
+      expect(sessionB.readTmuxSessionsCalls).toBe(2);
+    });
+    // One read before the switch and one after it, and one listing call, the
+    // screen's own: the link read the state instead of listing.
+    expect(listingCalls.count).toBe(1);
+
+    await act(async () => {
+      listingGate.release();
+    });
+    await waitFor(() => {
+      expect(screen.getByText('work - beta')).toBeTruthy();
+    });
+    expect(sessionNamesById.get(PROFILE_B)).toBe('work');
+    await fireEvent.press(screen.getByRole('button', { name: 'Instances' }));
+    await waitFor(() => {
+      expect(screen.getByText('play')).toBeTruthy();
+    });
+    expect(alertSpy).not.toHaveBeenCalled();
+  });
+
+  it('does not switch again when a newer link lands during the read after its switch', async () => {
+    const alertSpy = spyOnAlert();
+    const setup = createFocusSetup();
+    const { sessionA, sessionB } = setup;
+    sessionA.tmuxLocateResult = toFoundByPid('alpha work');
+    // The read would report the shell back on the previous session.
+    const { focusProps, heldRead, rerender } = await openLinkUpToItsPostSwitchRead({ readSessionName: 's-01', setup });
+
+    const newerLink = toPress({ hostname: 'example.com', pid: '7' }, '1700000000001');
+    await act(async () => {
+      rerender(<TerminalScreen {...focusProps} focusLink={newerLink} />);
+    });
+    await waitFor(() => {
+      expect(screen.getByText('example.com')).toBeTruthy();
+    });
+    await emitState(sessionA, { status: 'connected' });
+    await waitFor(() => {
+      expect(sessionA.focusedTmuxSessions).toEqual(['alpha work']);
+    });
+
+    await act(async () => {
+      heldRead.release();
+    });
+    await drainMicrotasks();
+
+    expect(sessionB.focusedTmuxSessions).toEqual(['work']);
+    expect(sessionA.focusedTmuxSessions).toEqual(['alpha work']);
+    expect(screen.getByText('alpha work - example.com')).toBeTruthy();
+    expect(alertSpy).not.toHaveBeenCalled();
+  });
+
+  it('does not switch again when a session is picked in the drawer during the read after its switch', async () => {
+    const alertSpy = spyOnAlert();
+    const setup = createFocusSetup();
+    const { sessionB } = setup;
+    const { heldRead, sessionNamesById } = await openLinkUpToItsPostSwitchRead({ readSessionName: 's-01', setup });
+
+    await fireEvent.press(screen.getByRole('button', { name: 'Instances' }));
+    await waitFor(() => {
+      expect(screen.getByTestId(`tmux-session-row-${PROFILE_B}-play`)).toBeTruthy();
+    });
+    await fireEvent.press(screen.getByTestId(`tmux-session-row-${PROFILE_B}-play`));
+    await waitFor(() => {
+      expect(sessionB.focusedTmuxSessions).toEqual(['work', 'play']);
+    });
+
+    await act(async () => {
+      heldRead.release();
+    });
+    await drainMicrotasks();
+
+    expect(sessionB.focusedTmuxSessions).toEqual(['work', 'play']);
+    expect(screen.getByText('play - beta')).toBeTruthy();
+    expect(sessionNamesById.get(PROFILE_B)).toBe('play');
+    expect(alertSpy).not.toHaveBeenCalled();
+  });
+
+  it('does not switch when OK is pressed after a newer link arrived', async () => {
+    const alertSpy = spyOnAlert();
+    const setup = createFocusSetup();
+    const { sessionB } = setup;
+    sessionB.tmuxLocateResult = { kind: 'found', matchedBy: 'cwd', sessionName: 'work' };
+    const { focusProps, rerender } = await renderFocusScreen({ focusLink: PID_LINK, setup });
+    await waitFor(() => {
+      expect(screen.getByText('beta')).toBeTruthy();
+    });
+    await emitState(sessionB, { status: 'connected' });
+    await waitFor(() => {
+      expect(alertSpy).toHaveBeenCalledTimes(1);
+    });
+
+    const newerLink = toPress({ hostname: 'example.com', pid: '7' }, '1700000000001');
+    await act(async () => {
+      rerender(<TerminalScreen {...focusProps} focusLink={newerLink} />);
+    });
+    await act(async () => {
+      alertSpy.mock.calls[0]?.[2]?.[0]?.onPress?.();
+    });
+    await drainMicrotasks();
+
+    expect(sessionB.focusedTmuxSessions).toHaveLength(0);
+  });
+
+  it('does not switch when OK is pressed after a session was picked in the drawer', async () => {
+    const alertSpy = spyOnAlert();
+    const setup = createFocusSetup();
+    const { sessionB } = setup;
+    sessionB.tmuxLocateResult = { kind: 'found', matchedBy: 'cwd', sessionName: 'work' };
+    sessionB.tmuxSessions = ['work', 'play'];
+    await renderFocusScreen({ focusLink: PID_LINK, setup });
+    await waitFor(() => {
+      expect(screen.getByText('beta')).toBeTruthy();
+    });
+    await emitState(sessionB, { status: 'connected' });
+    await waitFor(() => {
+      expect(alertSpy).toHaveBeenCalledTimes(1);
+    });
+
+    await fireEvent.press(screen.getByRole('button', { name: 'Instances' }));
+    await waitFor(() => {
+      expect(screen.getByTestId(`tmux-session-row-${PROFILE_B}-play`)).toBeTruthy();
+    });
+    await fireEvent.press(screen.getByTestId(`tmux-session-row-${PROFILE_B}-play`));
+    await waitFor(() => {
+      expect(sessionB.focusedTmuxSessions).toEqual(['play']);
+    });
+    await act(async () => {
+      alertSpy.mock.calls[0]?.[2]?.[0]?.onPress?.();
+    });
+    await drainMicrotasks();
+
+    expect(sessionB.focusedTmuxSessions).toEqual(['play']);
+    expect(screen.getByText('play - beta')).toBeTruthy();
+  });
+
+  it('does not switch again when the instance row is tapped during the read after its switch', async () => {
+    const alertSpy = spyOnAlert();
+    const setup = createFocusSetup();
+    const { sessionB } = setup;
+    const { heldRead } = await openLinkUpToItsPostSwitchRead({ readSessionName: 's-01', setup });
+
+    await fireEvent.press(screen.getByRole('button', { name: 'Instances' }));
+    await waitFor(() => {
+      expect(screen.getByLabelText('Select instance beta')).toBeTruthy();
+    });
+    await fireEvent.press(screen.getByLabelText('Select instance beta'));
+    await waitFor(() => {
+      expect(sessionB.detachedTmuxCount).toBe(1);
+    });
+
+    await act(async () => {
+      heldRead.release();
+    });
+    await drainMicrotasks();
+
+    // The row asked for the raw shell: the link does not put tmux back.
+    expect(sessionB.focusedTmuxSessions).toEqual(['work']);
+    expect(alertSpy).not.toHaveBeenCalled();
+  });
+
+  it('does not switch again when a session is created during the read after its switch', async () => {
+    const alertSpy = spyOnAlert();
+    const setup = createFocusSetup();
+    const { sessionB } = setup;
+    const { heldRead } = await openLinkUpToItsPostSwitchRead({ readSessionName: 's-01', setup });
+
+    await fireEvent.press(screen.getByRole('button', { name: 'Instances' }));
+    await waitFor(() => {
+      expect(screen.getByLabelText('Instance actions for beta')).toBeTruthy();
+    });
+    await fireEvent.press(screen.getByLabelText('Instance actions for beta'));
+    await fireEvent.press(screen.getByLabelText('New session on beta'));
+    await fireEvent.changeText(screen.getByTestId('tmux-new-session-name-input'), 'builds');
+    await fireEvent.press(screen.getByText('Create'));
+    await waitFor(() => {
+      expect(sessionB.focusedTmuxSessions).toEqual(['work', 'builds']);
+    });
+
+    await act(async () => {
+      heldRead.release();
+    });
+    await drainMicrotasks();
+
+    expect(sessionB.focusedTmuxSessions).toEqual(['work', 'builds']);
+    expect(screen.getByText('builds - beta')).toBeTruthy();
+    expect(alertSpy).not.toHaveBeenCalled();
+  });
+
+  it('does not switch again, or complain, when the instance is disconnected during the read', async () => {
+    const alertSpy = spyOnAlert();
+    const setup = createFocusSetup();
+    const { sessionB } = setup;
+    const { heldRead } = await openLinkUpToItsPostSwitchRead({ readSessionName: 's-01', setup });
+
+    await fireEvent.press(screen.getByRole('button', { name: 'Instances' }));
+    await waitFor(() => {
+      expect(screen.getByTestId(`servers-drawer-menu-${PROFILE_B}`)).toBeTruthy();
+    });
+    await fireEvent.press(screen.getByTestId(`servers-drawer-menu-${PROFILE_B}`));
+    await fireEvent.press(screen.getByTestId(`servers-drawer-disconnect-${PROFILE_B}`));
+    await act(async () => {
+      alertSpy.mock.calls[0]?.[2]?.[1]?.onPress?.();
+    });
+    await waitFor(() => {
+      expect(sessionB.endedCount).toBe(1);
+    });
+
+    await act(async () => {
+      heldRead.release();
+    });
+    await drainMicrotasks();
+
+    expect(sessionB.focusedTmuxSessions).toEqual(['work']);
+    // Only the disconnect was asked about: no failed switch is reported.
+    expect(alertSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not switch again, or complain, when the instance is removed during the read', async () => {
+    const alertSpy = spyOnAlert();
+    const setup = createFocusSetup();
+    const { sessionB } = setup;
+    const removeProfile = jest.fn(async () => {
+      return undefined;
+    });
+    const { heldRead } = await openLinkUpToItsPostSwitchRead({ readSessionName: 's-01', removeProfile, setup });
+
+    await fireEvent.press(screen.getByRole('button', { name: 'Instances' }));
+    await waitFor(() => {
+      expect(screen.getByTestId(`servers-drawer-menu-${PROFILE_B}`)).toBeTruthy();
+    });
+    await fireEvent.press(screen.getByTestId(`servers-drawer-menu-${PROFILE_B}`));
+    await fireEvent.press(screen.getByTestId(`servers-drawer-remove-${PROFILE_B}`));
+    await act(async () => {
+      alertSpy.mock.calls[0]?.[2]?.[1]?.onPress?.();
+    });
+    await waitFor(() => {
+      expect(removeProfile).toHaveBeenCalledWith({ id: PROFILE_B });
+      expect(sessionB.endedCount).toBe(1);
+    });
+
+    await act(async () => {
+      heldRead.release();
+    });
+    await drainMicrotasks();
+
+    expect(sessionB.focusedTmuxSessions).toEqual(['work']);
+    expect(alertSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps the switched session current when the on-connect listing lands stale during the read', async () => {
+    const alertSpy = spyOnAlert();
+    const setup = createFocusSetup();
+    const { sessionB } = setup;
+    // The screen's own on-connect listing was read before the switch, so it
+    // reports the previous session, and it lands while the link still reads.
+    const listingGate = createGate();
+    sessionB.listTmuxSessions = async () => {
+      await listingGate.promise;
+
+      return { currentSessionName: 's-01', kind: 'sessions' as const, sessionNames: ['s-01', 'work'] };
+    };
+    const { heldRead, sessionNamesById } = await openLinkUpToItsPostSwitchRead({ readSessionName: 's-01', setup });
+
+    await act(async () => {
+      listingGate.release();
+    });
+    await waitFor(() => {
+      expect(screen.getByText('s-01 - beta')).toBeTruthy();
+    });
+    expect(sessionNamesById.get(PROFILE_B)).toBe('s-01');
+
+    await act(async () => {
+      heldRead.release();
+    });
+    await waitFor(() => {
+      expect(sessionB.focusedTmuxSessions).toEqual(['work', 'work']);
+    });
+
+    expect(screen.getByText('work - beta')).toBeTruthy();
+    expect(sessionNamesById.get(PROFILE_B)).toBe('work');
+    expect(alertSpy).not.toHaveBeenCalled();
+  });
+
+  it('marks the switched session again when a stale listing lands during a read that shows the switch', async () => {
+    const alertSpy = spyOnAlert();
+    const setup = createFocusSetup();
+    const { sessionB } = setup;
+    const listingGate = createGate();
+    sessionB.listTmuxSessions = async () => {
+      await listingGate.promise;
+
+      return { currentSessionName: 's-01', kind: 'sessions' as const, sessionNames: ['s-01', 'work'] };
+    };
+    // The read after the switch shows the switched session, so no second switch follows.
+    const { heldRead, sessionNamesById } = await openLinkUpToItsPostSwitchRead({ readSessionName: 'work', setup });
+
+    await act(async () => {
+      listingGate.release();
+    });
+    await waitFor(() => {
+      expect(screen.getByText('s-01 - beta')).toBeTruthy();
+    });
+    expect(sessionNamesById.get(PROFILE_B)).toBe('s-01');
+
+    await act(async () => {
+      heldRead.release();
+    });
+    await drainMicrotasks();
+
+    expect(sessionB.focusedTmuxSessions).toEqual(['work']);
+    expect(screen.getByText('work - beta')).toBeTruthy();
+    expect(sessionNamesById.get(PROFILE_B)).toBe('work');
+    expect(alertSpy).not.toHaveBeenCalled();
+  });
+
+  it('says nothing when the switch of a superseded link was refused', async () => {
+    const alertSpy = spyOnAlert();
+    const setup = createFocusSetup();
+    const { sessionB } = setup;
+    sessionB.tmuxLocateResult = toFoundByPid('work');
+    // The switch is in flight when a newer link lands, and is refused after it.
+    const switchGate = createGate();
+    const switchAttempts = { count: 0 };
+    sessionB.focusTmuxSession = async () => {
+      switchAttempts.count += 1;
+      await switchGate.promise;
+
+      return false;
+    };
+    const { focusProps, rerender } = await renderFocusScreen({ focusLink: PID_LINK, setup });
+    await waitFor(() => {
+      expect(screen.getByText('beta')).toBeTruthy();
+    });
+    await emitState(sessionB, { status: 'connected' });
+    await waitFor(() => {
+      expect(switchAttempts.count).toBe(1);
+    });
+
+    const newerLink = toPress({ hostname: 'example.com', pid: '7' }, '1700000000001');
+    await act(async () => {
+      rerender(<TerminalScreen {...focusProps} focusLink={newerLink} />);
+    });
+    await act(async () => {
+      switchGate.release();
+    });
+    await drainMicrotasks();
+
+    expect(alertSpy).not.toHaveBeenCalled();
+    expect(screen.getByText('example.com')).toBeTruthy();
+  });
+
+  it('waits for the terminal to settle before locating and switching, so no second attach is typed', async () => {
+    // Timers only: promises keep running, so the link's own steps need no advancing.
+    jest.useFakeTimers({ doNotFake: ['nextTick', 'queueMicrotask', 'setImmediate'] });
+    try {
+      const alertSpy = spyOnAlert();
+      const setup = createFocusSetup();
+      const { sessionB } = setup;
+      sessionB.tmuxLocateResult = toFoundByPid('work');
+      // The client of the typed on-connect attach is not up for the first reads.
+      const terminal = { isClientUp: false, reads: 0, typedAttaches: 0 };
+      sessionB.readTmuxSessions = async () => {
+        terminal.reads += 1;
+        if (!terminal.isClientUp) {
+          return null;
+        }
+
+        return {
+          currentSessionName: sessionB.tmuxCurrentSessionName,
+          kind: 'sessions' as const,
+          sessionNames: ['s-01', 'work'],
+        };
+      };
+      const focusTmuxSession = sessionB.focusTmuxSession;
+      sessionB.focusTmuxSession = async (params) => {
+        // As the real one does: with the client up it switches that client,
+        // without one it has to type an attach.
+        if (!terminal.isClientUp) {
+          terminal.typedAttaches += 1;
+        }
+        const isFocused = await focusTmuxSession.call(sessionB, params);
+        sessionB.tmuxCurrentSessionName = params.sessionName;
+
+        return isFocused;
+      };
+      await renderFocusScreen({ focusLink: PID_LINK, setup });
+      await waitFor(() => {
+        expect(screen.getByText('beta')).toBeTruthy();
+      });
+
+      await emitState(sessionB, { status: 'connected' });
+      await waitFor(() => {
+        expect(terminal.reads).toBe(1);
+      });
+      expect(sessionB.locateTmuxSessionCalls).toHaveLength(0);
+
+      await advanceFocusTimers(constant.tmux.focusSettle.pollIntervalMs);
+      await advanceFocusTimers(constant.tmux.focusSettle.pollIntervalMs);
+
+      expect(terminal.reads).toBe(3);
+      expect(sessionB.locateTmuxSessionCalls).toHaveLength(0);
+      expect(sessionB.focusedTmuxSessions).toHaveLength(0);
+
+      // The attach lands: the next read answers, and only then is the session looked for.
+      terminal.isClientUp = true;
+      await advanceFocusTimers(constant.tmux.focusSettle.pollIntervalMs);
+
+      await waitFor(() => {
+        expect(sessionB.focusedTmuxSessions).toEqual(['work']);
+      });
+      // Three unanswered reads, one before the switch and one after it.
+      expect(terminal.reads).toBe(5);
+      expect(terminal.typedAttaches).toBe(0);
+      expect(sessionB.locateTmuxSessionCalls).toEqual([{ cwd: '/home/milos/code/app', pid: 4242 }]);
+      expect(alertSpy).not.toHaveBeenCalled();
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it('stops waiting for the terminal when a newer link lands, and reads no more', async () => {
+    jest.useFakeTimers({ doNotFake: ['nextTick', 'queueMicrotask', 'setImmediate'] });
+    try {
+      const alertSpy = spyOnAlert();
+      const setup = createFocusSetup();
+      const { sessionA, sessionB } = setup;
+      sessionA.tmuxLocateResult = toFoundByPid('alpha work');
+      // The terminal of instance beta never settles.
+      const reads = { count: 0 };
+      sessionB.readTmuxSessions = async () => {
+        reads.count += 1;
+
+        return null;
+      };
+      const { focusProps, rerender } = await renderFocusScreen({ focusLink: PID_LINK, setup });
+      await waitFor(() => {
+        expect(screen.getByText('beta')).toBeTruthy();
+      });
+      await emitState(sessionB, { status: 'connected' });
+      await waitFor(() => {
+        expect(reads.count).toBe(1);
+      });
+
+      const newerLink = toPress({ hostname: 'example.com', pid: '7' }, '1700000000001');
+      await act(async () => {
+        rerender(<TerminalScreen {...focusProps} focusLink={newerLink} />);
+      });
+      await waitFor(() => {
+        expect(screen.getByText('example.com')).toBeTruthy();
+      });
+      const readsWhenSuperseded = reads.count;
+      await advanceFocusTimers(constant.tmux.focusSettle.pollIntervalMs * 4);
+
+      expect(reads.count).toBe(readsWhenSuperseded);
+      expect(sessionB.locateTmuxSessionCalls).toHaveLength(0);
+      await emitState(sessionA, { status: 'connected' });
+      await waitFor(() => {
+        expect(sessionA.focusedTmuxSessions).toEqual(['alpha work']);
+      });
+      expect(alertSpy).not.toHaveBeenCalled();
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it('falls back to one login-shell listing when the terminal never settles', async () => {
+    jest.useFakeTimers({ doNotFake: ['nextTick', 'queueMicrotask', 'setImmediate'] });
+    try {
+      const alertSpy = spyOnAlert();
+      const setup = createFocusSetup();
+      const { sessionB } = setup;
+      sessionB.tmuxLocateResult = toFoundByPid('work');
+      const reads = { count: 0 };
+      sessionB.readTmuxSessions = async () => {
+        reads.count += 1;
+
+        return null;
+      };
+      // Every listing, the screen's own and each fallback, shows the previous session.
+      const listings = { count: 0 };
+      sessionB.listTmuxSessions = async () => {
+        listings.count += 1;
+
+        return { currentSessionName: 's-01', kind: 'sessions' as const, sessionNames: ['s-01', 'work'] };
+      };
+      await renderFocusScreen({ focusLink: PID_LINK, setup });
+      await waitFor(() => {
+        expect(screen.getByText('beta')).toBeTruthy();
+      });
+      await emitState(sessionB, { status: 'connected' });
+      await waitFor(() => {
+        expect(reads.count).toBe(1);
+      });
+      expect(sessionB.locateTmuxSessionCalls).toHaveLength(0);
+      const settleTimeMs = constant.tmux.focusSettle.timeoutMs + constant.tmux.focusSettle.pollIntervalMs;
+
+      // The deadline passes without one answer: a single listing decides, and it settles.
+      await advanceFocusTimers(settleTimeMs);
+      await waitFor(() => {
+        expect(sessionB.focusedTmuxSessions).toEqual(['work']);
+      });
+      expect(listings.count).toBe(2);
+
+      // After the switch the same: this time the listing shows the shell on the previous session.
+      await advanceFocusTimers(settleTimeMs);
+      await waitFor(() => {
+        expect(sessionB.focusedTmuxSessions).toEqual(['work', 'work']);
+      });
+      expect(listings.count).toBe(3);
+      expect(reads.count).toBe(66);
+      expect(alertSpy).not.toHaveBeenCalled();
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it('says nothing, and counts the session as shown, when neither read nor fallback listing settles', async () => {
+    jest.useFakeTimers({ doNotFake: ['nextTick', 'queueMicrotask', 'setImmediate'] });
+    try {
+      const alertSpy = spyOnAlert();
+      const setup = createFocusSetup();
+      const { sessionB } = setup;
+      sessionB.tmuxLocateResult = toFoundByPid('work');
+      sessionB.readTmuxSessions = async () => {
+        return null;
+      };
+      const listings = { count: 0 };
+      sessionB.listTmuxSessions = async () => {
+        listings.count += 1;
+
+        return {
+          kind: 'error' as const,
+          message: 'Could not list tmux sessions: tmux in a fresh login shell sees no server',
+        };
+      };
+      await renderFocusScreen({ focusLink: PID_LINK, setup });
+      await waitFor(() => {
+        expect(screen.getByText('beta')).toBeTruthy();
+      });
+      await emitState(sessionB, { status: 'connected' });
+      const settleTimeMs = constant.tmux.focusSettle.timeoutMs + constant.tmux.focusSettle.pollIntervalMs;
+
+      // Nothing settles before the switch either: the switch is tried all the same.
+      await advanceFocusTimers(settleTimeMs);
+      await waitFor(() => {
+        expect(sessionB.focusedTmuxSessions).toEqual(['work']);
+      });
+      expect(listings.count).toBe(2);
+      await advanceFocusTimers(settleTimeMs);
+      await waitFor(() => {
+        expect(listings.count).toBe(3);
+      });
+      await advanceFocusTimers(0);
+
+      expect(sessionB.focusedTmuxSessions).toEqual(['work']);
+      await waitFor(() => {
+        expect(screen.getByText('work - beta')).toBeTruthy();
+      });
+      expect(alertSpy).not.toHaveBeenCalled();
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it('does not switch again, or complain, when the top-bar Disconnect is used during the read', async () => {
+    const alertSpy = spyOnAlert();
+    const setup = createFocusSetup();
+    const { sessionB } = setup;
+    const { heldRead } = await openLinkUpToItsPostSwitchRead({ readSessionName: 's-01', setup });
+
+    await fireEvent.press(screen.getByRole('button', { name: 'Disconnect' }));
+    await act(async () => {
+      alertSpy.mock.calls[0]?.[2]?.[1]?.onPress?.();
+    });
+    await waitFor(() => {
+      expect(sessionB.endedCount).toBe(1);
+    });
+
+    await act(async () => {
+      heldRead.release();
+    });
+    await drainMicrotasks();
+
+    expect(sessionB.focusedTmuxSessions).toEqual(['work']);
+    // Only the disconnect was asked about: no failed switch is reported.
+    expect(alertSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not make the session current when it was superseded while its first switch was in flight', async () => {
+    const alertSpy = spyOnAlert();
+    const setup = createFocusSetup();
+    const { sessionB } = setup;
+    sessionB.tmuxLocateResult = toFoundByPid('work');
+    sessionB.tmuxSessions = ['work', 'play'];
+    const heldSwitch = holdSwitch(sessionB, 1);
+    const { sessionNamesById } = await renderFocusScreen({ focusLink: PID_LINK, setup });
+    await waitFor(() => {
+      expect(screen.getByText('beta')).toBeTruthy();
+    });
+    await emitState(sessionB, { status: 'connected' });
+    await waitFor(() => {
+      expect(heldSwitch.attempts()).toBe(1);
+    });
+
+    // The user picks another session of the same instance meanwhile.
+    await fireEvent.press(screen.getByRole('button', { name: 'Instances' }));
+    await waitFor(() => {
+      expect(screen.getByTestId(`tmux-session-row-${PROFILE_B}-play`)).toBeTruthy();
+    });
+    await fireEvent.press(screen.getByTestId(`tmux-session-row-${PROFILE_B}-play`));
+    await waitFor(() => {
+      expect(screen.getByText('play - beta')).toBeTruthy();
+    });
+    await act(async () => {
+      heldSwitch.release();
+    });
+    await drainMicrotasks();
+
+    // The switch's answer arrives, but a superseded link marks nothing.
+    expect(sessionB.focusedTmuxSessions).toEqual(['work', 'play']);
+    expect(screen.getByText('play - beta')).toBeTruthy();
+    expect(sessionNamesById.get(PROFILE_B)).toBe('play');
+    expect(alertSpy).not.toHaveBeenCalled();
+  });
+
+  it('does not make the session current when it was superseded while its second switch was in flight', async () => {
+    const alertSpy = spyOnAlert();
+    const setup = createFocusSetup();
+    const { sessionB } = setup;
+    sessionB.tmuxLocateResult = toFoundByPid('work');
+    sessionB.tmuxSessions = ['work', 'play'];
+    // Every read shows the shell on the previous session, so a second switch follows the first.
+    sessionB.readTmuxSessions = async () => {
+      return { currentSessionName: 's-01', kind: 'sessions' as const, sessionNames: ['s-01', 'work'] };
+    };
+    const heldSwitch = holdSwitch(sessionB, 2);
+    const { sessionNamesById } = await renderFocusScreen({ focusLink: PID_LINK, setup });
+    await waitFor(() => {
+      expect(screen.getByText('beta')).toBeTruthy();
+    });
+    await emitState(sessionB, { status: 'connected' });
+    await waitFor(() => {
+      expect(heldSwitch.attempts()).toBe(2);
+      expect(screen.getByText('work - beta')).toBeTruthy();
+    });
+
+    await fireEvent.press(screen.getByRole('button', { name: 'Instances' }));
+    await waitFor(() => {
+      expect(screen.getByTestId(`tmux-session-row-${PROFILE_B}-play`)).toBeTruthy();
+    });
+    await fireEvent.press(screen.getByTestId(`tmux-session-row-${PROFILE_B}-play`));
+    await waitFor(() => {
+      expect(screen.getByText('play - beta')).toBeTruthy();
+    });
+    await act(async () => {
+      heldSwitch.release();
+    });
+    await drainMicrotasks();
+
+    expect(sessionB.focusedTmuxSessions).toEqual(['work', 'work', 'play']);
+    expect(screen.getByText('play - beta')).toBeTruthy();
+    expect(sessionNamesById.get(PROFILE_B)).toBe('play');
+    expect(alertSpy).not.toHaveBeenCalled();
+  });
+
+  it('keeps a link parked on its instance when another instance is disconnected from the drawer', async () => {
+    const alertSpy = spyOnAlert();
+    const setup = createFocusSetup({ sessionB: createFakeSession('error') });
+    const { sessionA, sessionB } = setup;
+    sessionB.tmuxLocateResult = toFoundByPid('work');
+    await renderFocusScreen({ focusLink: PID_LINK, setup });
+    await waitFor(() => {
+      expect(screen.getByText('beta')).toBeTruthy();
+    });
+    // A background instance, connected and not the one the link is parked on.
+    await emitState(sessionA, { status: 'connected' });
+
+    await fireEvent.press(screen.getByRole('button', { name: 'Instances' }));
+    await waitFor(() => {
+      expect(screen.getByTestId(`servers-drawer-menu-${PROFILE_ID}`)).toBeTruthy();
+    });
+    await fireEvent.press(screen.getByTestId(`servers-drawer-menu-${PROFILE_ID}`));
+    await fireEvent.press(screen.getByTestId(`servers-drawer-disconnect-${PROFILE_ID}`));
+    await act(async () => {
+      alertSpy.mock.calls[0]?.[2]?.[1]?.onPress?.();
+    });
+    await waitFor(() => {
+      expect(sessionA.endedCount).toBe(1);
+    });
+
+    // The parked link is still there: it completes when its own instance connects.
+    await emitState(sessionB, { status: 'connecting' });
+    await emitState(sessionB, { status: 'connected' });
+    await waitFor(() => {
+      expect(sessionB.focusedTmuxSessions).toEqual(['work']);
+    });
+    expect(sessionB.locateTmuxSessionCalls).toEqual([{ cwd: '/home/milos/code/app', pid: 4242 }]);
+  });
+
+  it('keeps a link parked on its instance when another instance is removed from the drawer', async () => {
+    const alertSpy = spyOnAlert();
+    const setup = createFocusSetup({ sessionB: createFakeSession('error') });
+    const { sessionA, sessionB } = setup;
+    sessionB.tmuxLocateResult = toFoundByPid('work');
+    const removeProfile = jest.fn(async () => {
+      return undefined;
+    });
+    await renderFocusScreen({ focusLink: PID_LINK, removeProfile, setup });
+    await waitFor(() => {
+      expect(screen.getByText('beta')).toBeTruthy();
+    });
+    await emitState(sessionA, { status: 'connected' });
+
+    await fireEvent.press(screen.getByRole('button', { name: 'Instances' }));
+    await waitFor(() => {
+      expect(screen.getByTestId(`servers-drawer-menu-${PROFILE_ID}`)).toBeTruthy();
+    });
+    await fireEvent.press(screen.getByTestId(`servers-drawer-menu-${PROFILE_ID}`));
+    await fireEvent.press(screen.getByTestId(`servers-drawer-remove-${PROFILE_ID}`));
+    await act(async () => {
+      alertSpy.mock.calls[0]?.[2]?.[1]?.onPress?.();
+    });
+    await waitFor(() => {
+      expect(removeProfile).toHaveBeenCalledWith({ id: PROFILE_ID });
+      expect(sessionA.endedCount).toBe(1);
+    });
+
+    await emitState(sessionB, { status: 'connecting' });
+    await emitState(sessionB, { status: 'connected' });
+    await waitFor(() => {
+      expect(sessionB.focusedTmuxSessions).toEqual(['work']);
+    });
+    expect(sessionB.locateTmuxSessionCalls).toEqual([{ cwd: '/home/milos/code/app', pid: 4242 }]);
   });
 });

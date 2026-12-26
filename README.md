@@ -54,6 +54,7 @@ The titles link to each feature's section in [resource/docs/features.md](resourc
 - **Pinch to zoom** — adjust the terminal font size with a pinch, or pick a size in settings.
 - **Full screen**: a floating button hides the keyboard, extra keys and header so the terminal fills the screen, even behind the camera cutout.
 - **tmux sessions** — a drawer to switch, create, rename, clone, and delete sessions, so long-running remote programs survive disconnects.
+- **Deep links**: open `relay://?hostname=<machine>&pid=<pid>&at=<arrival>&cwd=<cwd>` from another app to land in the tmux session of a process on one of your machines.
 - **Settings** — light/dark/system theming, terminal preferences, and device-key management (rename or regenerate).
 
 For a deeper look at each feature — settings, edge cases, and how things work under the hood — see [resource/docs/features.md](resource/docs/features.md).

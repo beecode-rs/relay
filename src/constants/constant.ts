@@ -72,6 +72,20 @@ export const constant = {
     },
   },
   tmux: {
+    // A focus link waits for the terminal to settle before it switches a
+    // session, and after the switch on a connection it opened: the on-connect
+    // attach is typed while the shell may still be running its rc. The
+    // terminal is read this often, for at most this long, before the link
+    // falls back to one login-shell listing.
+    focusSettle: {
+      pollIntervalMs: 250,
+      timeoutMs: 8000,
+    },
+    locate: {
+      // Parent hops followed upwards from a pid before its ancestry is given
+      // up, so a process table that loops cannot keep the walk running.
+      maxParentHops: 12,
+    },
     // Exec channels run a non-interactive shell whose PATH often lacks user-installed
     // tmux (Linuxbrew, Homebrew), so a bare `tmux` resolves to an older system build
     // that cannot talk to the running server ("server exited unexpectedly"). Login

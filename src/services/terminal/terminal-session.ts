@@ -9,6 +9,8 @@ import type { SshTerminalPort } from '@/services/terminal/ssh-terminal-port';
 import { tmuxAttachUtil } from '@/services/terminal/tmux-attach';
 import { tmuxCheckUtil } from '@/services/terminal/tmux-check';
 import type { TmuxListOutcome } from '@/services/terminal/tmux-check';
+import type { TmuxLocateMatchSource } from '@/services/terminal/tmux-locate';
+import { tmuxLocateUtil } from '@/services/terminal/tmux-locate';
 import { createTerminalEmulator } from '@/services/terminal/terminal-emulator';
 import type { TerminalEmulator, TerminalEmulatorFactory } from '@/services/terminal/terminal-emulator';
 import type { TerminalSnapshot } from '@/services/terminal/terminal-serializer';
@@ -39,6 +41,11 @@ export type TmuxPrompt = { installCommand: string | null };
 
 export type TmuxSessionListResult =
   | { kind: 'sessions'; currentSessionName: string | null; sessionNames: string[] }
+  | { kind: 'error'; message: string };
+
+export type TmuxSessionLocateResult =
+  | { kind: 'found'; matchedBy: TmuxLocateMatchSource; sessionName: string }
+  | { kind: 'not-found' }
   | { kind: 'error'; message: string };
 
 export type TerminalSessionState = {
@@ -404,6 +411,80 @@ export class TerminalSession {
     }
   }
 
+  // The OS hostname of the machine behind the connection, so a deep link
+  // naming that machine can be matched to this instance. One exec, so it
+  // adds no shell history. Null means nothing was learned: not connected,
+  // the connection changed under the read, or the exec failed or printed
+  // nothing. Like readTmuxSessions it waits out the on-connect auto-attach,
+  // so the hostname exec never overtakes the tmux probe.
+  async readMachineHostname(): Promise<string | null> {
+    if (this.state.status !== 'connected') {
+      return null;
+    }
+    const epoch = this.connectionEpoch;
+    try {
+      await this.tmuxAutoAttach;
+      if (epoch !== this.connectionEpoch || this.state.status !== 'connected') {
+        return null;
+      }
+      const execResult = await this.port.exec('hostname');
+      if (epoch !== this.connectionEpoch || this.state.status !== 'connected') {
+        return null;
+      }
+      const hostname = this.toHostnameOf({ stdout: execResult.stdout });
+      if (execResult.exitCode !== 0 || hostname === null) {
+        return null;
+      }
+
+      return hostname;
+    } catch {
+      return null;
+    }
+  }
+
+  // Names the tmux session that holds the process `pid` on this machine, so a
+  // caller can focus it: the pane whose process the pid is or whose process
+  // tree contains it, else, when a cwd is given, the most recently active pane
+  // whose directory is that cwd (matchedBy is then 'cwd', a guess the caller
+  // should announce). Like readMachineHostname it waits out the on-connect
+  // auto-attach and runs one exec. A failed exec, or a connection that changed
+  // meanwhile, is an error; 'not-found' means the lookup ran and no pane
+  // matched, including a pid that exited or runs under no pane.
+  async locateTmuxSession(params: { cwd?: string; pid?: number }): Promise<TmuxSessionLocateResult> {
+    const { cwd, pid } = params;
+    if (this.state.status !== 'connected') {
+      return { kind: 'error', message: 'Could not locate the tmux session: the terminal is not connected' };
+    }
+    const epoch = this.connectionEpoch;
+    try {
+      await this.tmuxAutoAttach;
+      if (!this.isConnectionCurrent(epoch)) {
+        return { kind: 'error', message: 'Could not locate the tmux session: the connection changed meanwhile' };
+      }
+      const execResult = await this.port.exec(tmuxLocateUtil.toLocateScript());
+      if (!this.isConnectionCurrent(epoch)) {
+        return { kind: 'error', message: 'Could not locate the tmux session: the connection changed meanwhile' };
+      }
+      if (execResult.exitCode !== 0) {
+        return {
+          kind: 'error',
+          message: `Could not locate the tmux session: the remote script exited with code ${String(execResult.exitCode)}`,
+        };
+      }
+      const snapshot = tmuxLocateUtil.parse({ stdout: execResult.stdout });
+      const located = tmuxLocateUtil.toLocatedSession({ cwd, pid, snapshot });
+      if (located === null) {
+        return { kind: 'not-found' };
+      }
+
+      return { kind: 'found', matchedBy: located.matchedBy, sessionName: located.sessionName };
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+
+      return { kind: 'error', message: `Could not locate the tmux session: ${message}` };
+    }
+  }
+
   // Status of every tmux session for the drawer dots. It runs on the exec
   // channel, not in a login shell like listTmuxSessions: a login shell per
   // poll would cost far more and record one history enable line every poll.
@@ -743,6 +824,34 @@ export class TerminalSession {
     }
 
     return newestClientSessionName;
+  }
+
+  // The last non-empty line of the exec's output. A shell rc that prints in a
+  // non-interactive exec (fish's config.fish, BASH_ENV) puts its lines first,
+  // and `hostname` is the last command that ran. The desktop reads the same
+  // line, so both sides learn the same name.
+  private toHostnameOf(params: { stdout: string }): string | null {
+    const { stdout } = params;
+    const lines = stdout
+      .split('\n')
+      .map((line) => {
+        return line.trim();
+      })
+      .filter((line) => {
+        return line !== '';
+      });
+    const hostname = lines[lines.length - 1];
+    if (hostname === undefined) {
+      return null;
+    }
+
+    return hostname;
+  }
+
+  // Whether a read started on `epoch` may still be trusted: the same
+  // connection, and still connected.
+  private isConnectionCurrent(epoch: number): boolean {
+    return epoch === this.connectionEpoch && this.state.status === 'connected';
   }
 
   // A failed or empty ps run still counts as a sample: nothing runs until the

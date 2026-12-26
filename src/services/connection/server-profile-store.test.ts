@@ -1,4 +1,5 @@
 import type { ServerCredentialStore } from '@/services/connection/credential-store';
+import type { ServerHostnameStore } from '@/services/connection/server-hostname-store';
 import type { ServerLastSessionStore } from '@/services/connection/server-last-session-store';
 import type { AsyncStorageLike } from '@/services/connection/server-profile-store';
 import { AsyncStorageServerProfileStore } from '@/services/connection/server-profile-store';
@@ -59,6 +60,23 @@ const createLastSessionStore = () => {
   };
 
   return { sessionNamesById, store };
+};
+
+const createHostnameStore = () => {
+  const hostnamesById = new Map<string, string>();
+  const store: ServerHostnameStore = {
+    async clear({ id }) {
+      hostnamesById.delete(id);
+    },
+    async find({ id }) {
+      return hostnamesById.get(id) ?? null;
+    },
+    async save({ hostname, id }) {
+      hostnamesById.set(id, hostname);
+    },
+  };
+
+  return { hostnamesById, store };
 };
 
 const toProfile = (overrides: Partial<ServerProfile> = {}): ServerProfile => {
@@ -166,6 +184,21 @@ describe('AsyncStorageServerProfileStore', () => {
     expect(await store.list()).toEqual([]);
     expect(credentialStore.secretsById.has('server-1')).toBe(false);
     expect(lastSessionStore.sessionNamesById.has('server-1')).toBe(false);
+  });
+
+  it('forgets the remembered hostname with the profile', async () => {
+    const hostnameStore = createHostnameStore();
+    const store = new AsyncStorageServerProfileStore({
+      credentialStore: createCredentialStore().store,
+      hostnameStore: hostnameStore.store,
+      storage: createMemoryStorage(),
+    });
+
+    await store.save({ profile: toProfile() });
+    await hostnameStore.store.save({ hostname: 'workstation-42', id: 'server-1' });
+    await store.remove({ id: 'server-1' });
+
+    expect(hostnameStore.hostnamesById.has('server-1')).toBe(false);
   });
 });
 

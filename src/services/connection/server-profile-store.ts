@@ -2,6 +2,8 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 
 import type { ServerCredentialStore } from '@/services/connection/credential-store';
 import { serverCredentialStore } from '@/services/connection/credential-store';
+import type { ServerHostnameStore } from '@/services/connection/server-hostname-store';
+import { serverHostnameStore } from '@/services/connection/server-hostname-store';
 import type { ServerLastSessionStore } from '@/services/connection/server-last-session-store';
 import { serverLastSessionStore } from '@/services/connection/server-last-session-store';
 import type { ServerProfile, ServerProfileSecrets } from '@/services/connection/server-profile';
@@ -34,18 +36,21 @@ const LEGACY_STORAGE_KEY = 'connection-profile';
 
 export class AsyncStorageServerProfileStore implements ServerProfileStore {
   private readonly credentialStore: ServerCredentialStore;
+  private readonly hostnameStore: ServerHostnameStore;
   private readonly lastSessionStore: ServerLastSessionStore;
   private readonly storage: AsyncStorageLike;
 
   constructor(
     params: {
       credentialStore?: ServerCredentialStore;
+      hostnameStore?: ServerHostnameStore;
       lastSessionStore?: ServerLastSessionStore;
       storage?: AsyncStorageLike;
     } = {}
   ) {
     this.storage = params.storage ?? AsyncStorage;
     this.credentialStore = params.credentialStore ?? serverCredentialStore;
+    this.hostnameStore = params.hostnameStore ?? serverHostnameStore;
     this.lastSessionStore = params.lastSessionStore ?? serverLastSessionStore;
   }
 
@@ -82,6 +87,7 @@ export class AsyncStorageServerProfileStore implements ServerProfileStore {
     await this.storage.setItem(PROFILE_STORAGE_KEY, JSON.stringify(withoutMatch));
     await this.credentialStore.remove({ id: params.id });
     await this.lastSessionStore.clear({ id: params.id });
+    await this.hostnameStore.clear({ id: params.id });
   }
 
   async migrateLegacyProfile(): Promise<void> {

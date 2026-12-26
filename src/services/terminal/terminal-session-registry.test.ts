@@ -1,7 +1,9 @@
+import type { ServerHostnameStore } from '@/services/connection/server-hostname-store';
 import { createMockSshBridge } from '@/services/terminal/mock-ssh-bridge';
-import type { MockSshBridge } from '@/services/terminal/mock-ssh-bridge';
+import type { MockConnectFailure, MockSshBridge } from '@/services/terminal/mock-ssh-bridge';
 import { TerminalSessionRegistry } from '@/services/terminal/terminal-session-registry';
-import type { SshConnectOptions } from '@/services/terminal/ssh-terminal-types';
+import type { SshConnectOptions, SshExecResult } from '@/services/terminal/ssh-terminal-types';
+import { tmuxCheckUtil } from '@/services/terminal/tmux-check';
 
 jest.mock('react-native', () => {
   return { Platform: { OS: 'android' } };
@@ -24,9 +26,27 @@ type RegistryHarness = {
   registry: TerminalSessionRegistry;
 };
 
+const createHostnameStore = () => {
+  const hostnamesById = new Map<string, string>();
+  const store: ServerHostnameStore = {
+    async clear({ id }) {
+      hostnamesById.delete(id);
+    },
+    async find({ id }) {
+      return hostnamesById.get(id) ?? null;
+    },
+    async save({ hostname, id }) {
+      hostnamesById.set(id, hostname);
+    },
+  };
+
+  return { hostnamesById, store };
+};
+
 const createRegistryHarness = (): RegistryHarness => {
   const bridges: MockSshBridge[] = [];
   const registry = new TerminalSessionRegistry({
+    hostnameStore: createHostnameStore().store,
     portFactory: () => {
       const bridge = createMockSshBridge();
       bridges.push(bridge);
@@ -148,5 +168,192 @@ describe('TerminalSessionRegistry close handling', () => {
     await registry.ensureStarted({ profileId: 'a', connectOptions: toOptions('a.example.com') });
     bridges[0].emitError({ code: 'auth', message: 'boom' });
     expect(registry.find('a')).not.toBeNull();
+  });
+});
+
+describe('TerminalSessionRegistry hostname', () => {
+  const TMUX_PRESENT_RESULT: SshExecResult = { exitCode: 0, stderr: '', stdout: 'tmux=present\nuid=1000\n' };
+  const TMUX_MISSING_RESULT: SshExecResult = {
+    exitCode: 0,
+    stderr: '',
+    stdout: 'tmux=missing\npm=apt-get\nuid=1000\n',
+  };
+
+  type HostnameHarness = {
+    bridges: MockSshBridge[];
+    hostnameStore: ReturnType<typeof createHostnameStore>;
+    registry: TerminalSessionRegistry;
+  };
+
+  // Every bridge the registry creates answers its execs from the same FIFO
+  // queue, so the results are lined up before the connect that issues them.
+  const createHostnameHarness = (
+    params: { connectFailure?: MockConnectFailure; execResults?: (SshExecResult | Error)[] } = {}
+  ): HostnameHarness => {
+    const hostnameStore = createHostnameStore();
+    const bridges: MockSshBridge[] = [];
+    const registry = new TerminalSessionRegistry({
+      hostnameStore: hostnameStore.store,
+      portFactory: () => {
+        const bridge = createMockSshBridge();
+        if (params.connectFailure !== undefined) {
+          bridge.failNextConnect(params.connectFailure);
+        }
+        params.execResults?.forEach((result) => {
+          bridge.queueExecResult(result);
+        });
+        bridges.push(bridge);
+        return bridge;
+      },
+    });
+
+    return { bridges, hostnameStore, registry };
+  };
+
+  const toHostnameResult = (hostname: string): SshExecResult => {
+    return { exitCode: 0, stderr: '', stdout: `${hostname}\n` };
+  };
+
+  const countHostnameExecs = (bridge: MockSshBridge): number => {
+    return bridge.execCalls.filter((command) => {
+      return command === 'hostname';
+    }).length;
+  };
+
+  // The hostname is learned in the background after the connect, so the
+  // assertions wait for it rather than for a fixed number of ticks.
+  const waitFor = async (condition: () => boolean): Promise<void> => {
+    for (let attempt = 0; attempt < 50 && !condition(); attempt += 1) {
+      await new Promise<void>((resolve) => {
+        setTimeout(resolve, 0);
+      });
+    }
+  };
+
+  const tick = async (): Promise<void> => {
+    await new Promise<void>((resolve) => {
+      setTimeout(resolve, 0);
+    });
+  };
+
+  it('remembers the machine hostname under the profile id once connected', async () => {
+    const { bridges, hostnameStore, registry } = createHostnameHarness({
+      execResults: [TMUX_PRESENT_RESULT, toHostnameResult('workstation-42')],
+    });
+
+    await registry.ensureStarted({ profileId: 'a', connectOptions: toOptions('a.example.com') });
+    await waitFor(() => {
+      return hostnameStore.hostnamesById.has('a');
+    });
+
+    expect(hostnameStore.hostnamesById.get('a')).toBe('workstation-42');
+    expect(bridges[0].execCalls).toEqual([tmuxCheckUtil.probeScript, 'hostname']);
+  });
+
+  it('reads it once per connection, not on every update that stays connected', async () => {
+    const { bridges, hostnameStore, registry } = createHostnameHarness({
+      execResults: [TMUX_MISSING_RESULT, toHostnameResult('workstation-42')],
+    });
+    const entry = await registry.ensureStarted({ profileId: 'a', connectOptions: toOptions('a.example.com') });
+    await waitFor(() => {
+      return hostnameStore.hostnamesById.has('a');
+    });
+
+    // Dismissing the tmux prompt announces the still-connected state again.
+    expect(entry.session.currentState.tmuxPrompt).toBeDefined();
+    entry.session.dismissTmuxPrompt();
+    await tick();
+
+    expect(entry.session.currentState.tmuxPrompt).toBeUndefined();
+    expect(countHostnameExecs(bridges[0])).toBe(1);
+  });
+
+  it('reads it again for every new connection', async () => {
+    const { bridges, hostnameStore, registry } = createHostnameHarness({
+      execResults: [TMUX_PRESENT_RESULT, toHostnameResult('old-name')],
+    });
+    await registry.ensureStarted({ profileId: 'a', connectOptions: toOptions('a.example.com') });
+    await waitFor(() => {
+      return hostnameStore.hostnamesById.get('a') === 'old-name';
+    });
+
+    // A dropped connection leaves the entry in place for a reconnect.
+    bridges[0].emitError({ code: 'network', message: 'dropped' });
+    bridges[0].queueExecResult(TMUX_PRESENT_RESULT);
+    bridges[0].queueExecResult(toHostnameResult('new-name'));
+    await registry.ensureStarted({ profileId: 'a', connectOptions: toOptions('a.example.com') });
+    await waitFor(() => {
+      return hostnameStore.hostnamesById.get('a') === 'new-name';
+    });
+
+    expect(countHostnameExecs(bridges[0])).toBe(2);
+  });
+
+  it('learns it when a pending host key is accepted', async () => {
+    const { hostnameStore, registry } = createHostnameHarness({
+      connectFailure: {
+        code: 'host-key-unknown',
+        message: 'unknown host key',
+        fingerprint: 'SHA256:abc',
+        hostKeyLine: 'a.example.com ssh-ed25519 AAAA',
+      },
+      execResults: [TMUX_PRESENT_RESULT, toHostnameResult('workstation-42')],
+    });
+
+    const entry = await registry.ensureStarted({ profileId: 'a', connectOptions: toOptions('a.example.com') });
+
+    expect(entry.session.status).toBe('host-key-unknown');
+    expect(hostnameStore.hostnamesById.size).toBe(0);
+
+    entry.session.acceptHostKey();
+    await waitFor(() => {
+      return hostnameStore.hostnamesById.has('a');
+    });
+
+    expect(hostnameStore.hostnamesById.get('a')).toBe('workstation-42');
+  });
+
+  it('learns nothing from a session that fails to connect', async () => {
+    const { bridges, hostnameStore, registry } = createHostnameHarness({
+      connectFailure: { code: 'auth', message: 'bad credentials' },
+    });
+
+    const entry = await registry.ensureStarted({ profileId: 'a', connectOptions: toOptions('a.example.com') });
+
+    expect(entry.session.status).toBe('error');
+    expect(bridges[0].execCalls).toEqual([]);
+    expect(hostnameStore.hostnamesById.size).toBe(0);
+  });
+
+  it('keeps what was remembered when the exec channel fails', async () => {
+    const { bridges, hostnameStore, registry } = createHostnameHarness({
+      execResults: [TMUX_PRESENT_RESULT, new Error('exec channel refused')],
+    });
+    await hostnameStore.store.save({ hostname: 'old-name', id: 'a' });
+
+    await registry.ensureStarted({ profileId: 'a', connectOptions: toOptions('a.example.com') });
+    await waitFor(() => {
+      return countHostnameExecs(bridges[0]) === 1;
+    });
+    await tick();
+
+    expect(countHostnameExecs(bridges[0])).toBe(1);
+    expect(hostnameStore.hostnamesById.get('a')).toBe('old-name');
+  });
+
+  it('keeps what was remembered when the hostname output is empty', async () => {
+    const { bridges, hostnameStore, registry } = createHostnameHarness({
+      execResults: [TMUX_PRESENT_RESULT, { exitCode: 0, stderr: '', stdout: '\n' }],
+    });
+    await hostnameStore.store.save({ hostname: 'old-name', id: 'a' });
+
+    await registry.ensureStarted({ profileId: 'a', connectOptions: toOptions('a.example.com') });
+    await waitFor(() => {
+      return countHostnameExecs(bridges[0]) === 1;
+    });
+    await tick();
+
+    expect(countHostnameExecs(bridges[0])).toBe(1);
+    expect(hostnameStore.hostnamesById.get('a')).toBe('old-name');
   });
 });

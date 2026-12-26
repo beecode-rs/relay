@@ -26,6 +26,8 @@ import { useOptionalTerminalPreference } from '@/components/terminal-preference-
 import { charMetrics } from '@/features/terminal/char-metrics';
 import { ExtraKeysRow } from '@/features/terminal/extra-keys-row';
 import { FloatingButton } from '@/features/terminal/floating-button';
+import { focusLinkUtil } from '@/features/terminal/focus-link-util';
+import type { FocusLink, FocusRequest } from '@/features/terminal/focus-link-util';
 import { HiddenKeyboardInput } from '@/features/terminal/hidden-keyboard-input';
 import type { TerminalInputRef, TerminalKeyboardBuffer } from '@/features/terminal/hidden-keyboard-input';
 import { modifierInput } from '@/features/terminal/modifier-input';
@@ -39,6 +41,8 @@ import { useTerminalSnapshot } from '@/features/terminal/use-terminal-snapshot';
 import { useTmuxStatusPolling } from '@/features/terminal/use-tmux-status-polling';
 import { useIsAppActive } from '@/hooks/use-is-app-active';
 import { serverConnectOptions } from '@/services/connection/connect-options';
+import { serverHostnameStore as defaultHostnameStore } from '@/services/connection/server-hostname-store';
+import type { ServerHostnameStore } from '@/services/connection/server-hostname-store';
 import { serverLastSessionStore } from '@/services/connection/server-last-session-store';
 import type { ServerLastSessionStore } from '@/services/connection/server-last-session-store';
 import { mergeAcceptedHostKey } from '@/services/connection/server-profile';
@@ -52,7 +56,9 @@ import { terminalSessionRegistry } from '@/services/terminal/terminal-session-re
 import type {
   TerminalSession,
   TerminalSessionState,
+  TerminalSessionStatus,
   TmuxSessionListResult,
+  TmuxSessionLocateResult,
   TmuxPrompt,
 } from '@/services/terminal/terminal-session';
 import { DEFAULT_TERMINAL_PREFERENCE } from '@/services/terminal/terminal-preference';
@@ -81,6 +87,7 @@ export type TerminalScreenSession = Pick<
   | 'killTmuxSession'
   | 'listRemoteDirectories'
   | 'listTmuxSessions'
+  | 'locateTmuxSession'
   | 'pollTmuxSessionStatuses'
   | 'readTmuxSessions'
   | 'rejectHostKey'
@@ -130,6 +137,8 @@ export type TerminalScreenProps = {
   activeServerStore?: ActiveServerStore;
   persistAcceptedHostKey?: (hostKeyLine: string) => Promise<void>;
   lastSessionStore?: ServerLastSessionStore;
+  focusLink?: FocusLink;
+  hostnameStore?: ServerHostnameStore;
 };
 
 type TerminalAreaSize = { heightPx: number; widthPx: number };
@@ -180,7 +189,7 @@ const statusHeadlineOf = (state: TerminalSessionState): string => {
   return 'Disconnected';
 };
 
-const toServerDisplayNameOf = (options: SshConnectOptions): string => {
+const toServerDisplayNameOf = (options: Pick<SshConnectOptions, 'host' | 'label'>): string => {
   if (options.label === undefined || options.label === '' || options.label === options.host) {
     return options.host;
   }
@@ -218,6 +227,91 @@ const defaultListProfiles: ServerProfileLister = async () => {
 
 const defaultRemoveProfile: ServerProfileRemover = (params) => {
   return serverProfileStore.remove(params);
+};
+
+const NO_FOCUS_LINK: FocusLink = { kind: 'none' };
+
+type TmuxLocatedSession = Extract<TmuxSessionLocateResult, { kind: 'found' }>;
+
+type FocusSessionSource = Pick<TerminalSession, 'status' | 'subscribe'>;
+
+// How starting the instance of a focus link ended. A profile without a usable
+// credential is told apart from a start that failed, since only the first is
+// something the user can fix in the instance form.
+type FocusEntryStart =
+  | { entry: TerminalScreenRegistryEntry; kind: 'started' }
+  | { kind: 'no-credentials' }
+  | { kind: 'failed' };
+
+// What became of switching to a located session: the shell shows it, the
+// switch was refused, or a newer link or a drawer selection took over while
+// this one was settling, so it stopped acting.
+type FocusSwitch = 'focused' | 'refused' | 'superseded';
+
+// A parked focus link is dropped, not completed, once its session is in one
+// of these: a reconnect then runs on a new session, which the link never sees.
+const FOCUS_LINK_END_STATUSES: readonly TerminalSessionStatus[] = ['closed', 'idle'];
+
+// Parks the link until its session is connected, which resolves true. It
+// parks through connecting, the host-key prompt and a failed connection: the
+// user may repair that and press Reconnect, and landing on the session is
+// then the completion of what the link asked for. The status at the start is
+// read too, since a real start resolves once the connect attempt is over and
+// a failed one has left the session in error before the park begins.
+const parkFocusLinkUntilConnected = (params: { session: FocusSessionSource }): Promise<boolean> => {
+  const { session } = params;
+  const isEnded = FOCUS_LINK_END_STATUSES.includes(session.status);
+  if (session.status === 'connected' || isEnded) {
+    return Promise.resolve(session.status === 'connected');
+  }
+  return new Promise((resolve) => {
+    const unsubscribe = session.subscribe((state) => {
+      if (state.status === 'connected' || FOCUS_LINK_END_STATUSES.includes(state.status)) {
+        unsubscribe();
+        resolve(state.status === 'connected');
+      }
+    });
+  });
+};
+
+// What waiting for the terminal to settle ended with: a listing of it,
+// settled or not, or the run superseded meanwhile.
+type FocusSettle = { kind: 'listing'; listed: TmuxSessionListResult } | { kind: 'superseded' };
+
+// The pause between two reads of the terminal.
+const pauseFocusPoll = (params: { delayMs: number }): Promise<void> => {
+  const { delayMs } = params;
+
+  return new Promise((resolve) => {
+    setTimeout(resolve, delayMs);
+  });
+};
+
+const toSessionNotFoundMessage = (params: { cwd?: string; label: string; pid?: number }): string => {
+  const { cwd, label, pid } = params;
+  if (pid !== undefined) {
+    return `No tmux session on ${label} holds process ${pid}. Showing the last session instead.`;
+  }
+
+  return `No tmux session on ${label} is in ${cwd ?? ''}. Showing the last session instead.`;
+};
+
+const toLocatedByFolderMessage = (params: { cwd: string; pid: number; sessionName: string }): string => {
+  const { cwd, pid, sessionName } = params;
+
+  return `No tmux session holds process ${pid}. Opening ${sessionName}, the most recent one in ${cwd}.`;
+};
+
+const toNoCredentialMessage = (params: { label: string }): string => {
+  const { label } = params;
+
+  return `The instance "${label}" has no password or key Relay can use. Edit the instance to set one.`;
+};
+
+const toSwitchFailedMessage = (params: { sessionName: string }): string => {
+  const { sessionName } = params;
+
+  return `Relay could not switch to ${sessionName}. Try again from the session list.`;
 };
 
 export const screenBottomInsetOf = (keyboardHeight: number, navigationBarInset: number, os: string): number => {
@@ -284,6 +378,8 @@ export function TerminalScreen({
   activeServerStore = defaultActiveServerStore,
   persistAcceptedHostKey,
   lastSessionStore = serverLastSessionStore,
+  focusLink = NO_FOCUS_LINK,
+  hostnameStore = defaultHostnameStore,
 }: TerminalScreenProps) {
   const [isFontsLoaded] = useFonts({ JetBrainsMono_400Regular, JetBrainsMono_700Bold });
   const [hasCheckedProfile, setHasCheckedProfile] = useState(false);
@@ -390,6 +486,11 @@ export function TerminalScreen({
         continue;
       }
       const entry = await registry.ensureStarted({ profileId: candidateId, connectOptions: options });
+      // A selection made while this connection was opening (a focus link, the
+      // drawer) is kept: this restores the remembered instance, nothing more.
+      if (terminalTargetRef.current !== currentTarget) {
+        return;
+      }
       setIsSetupNeeded(false);
       setHasCheckedProfile(true);
       setTerminalTarget(entry);
@@ -716,6 +817,7 @@ export function TerminalScreen({
         { style: 'cancel', text: 'Cancel' },
         {
           onPress: () => {
+            supersedeFocusLinksOf({ profileId });
             registry.disconnect(profileId);
           },
           style: 'destructive',
@@ -937,6 +1039,7 @@ export function TerminalScreen({
   const selectServerEntry = (entry: TerminalScreenRegistryEntry, wasStartedNow: boolean) => {
     setTerminalTarget(entry);
     setIsSetupNeeded(false);
+    supersedeFocusLinks();
     // The instance row is the "machine" view: detach tmux and show the raw shell.
     void (async () => {
       if (wasStartedNow) {
@@ -959,7 +1062,7 @@ export function TerminalScreen({
     })();
   };
 
-  const setCurrentTmuxSession = (targetProfileId: string, sessionName: string) => {
+  const setCurrentTmuxSession = useCallback((targetProfileId: string, sessionName: string) => {
     setTmuxListings((previous) => {
       const listing = previous[targetProfileId];
       if (listing === undefined) {
@@ -967,10 +1070,11 @@ export function TerminalScreen({
       }
       return { ...previous, [targetProfileId]: { ...listing, currentSessionName: sessionName } };
     });
-  };
+  }, []);
 
   const handleDrawerSelectSession = (targetProfileId: string, sessionName: string) => {
     setIsDrawerOpen(false);
+    supersedeFocusLinks();
     const entry = registry.find(targetProfileId);
     if (entry === null) {
       return;
@@ -1034,6 +1138,7 @@ export function TerminalScreen({
     remotePath: string
   ) => {
     setIsDrawerOpen(false);
+    supersedeFocusLinks();
     const entry = registry.find(targetProfileId);
     if (entry === null) {
       return;
@@ -1059,6 +1164,7 @@ export function TerminalScreen({
     if (terminalTarget !== null && targetProfileId === terminalTarget.profileId) {
       setIsDrawerOpen(false);
     }
+    supersedeFocusLinksOf({ profileId: targetProfileId });
     registry.disconnect(targetProfileId);
   };
 
@@ -1070,6 +1176,7 @@ export function TerminalScreen({
     if (wasActive) {
       setIsDrawerOpen(false);
     }
+    supersedeFocusLinksOf({ profileId: targetProfileId });
     registry.disconnect(targetProfileId);
     void removeProfile({ id: targetProfileId })
       .then(async () => {
@@ -1157,6 +1264,409 @@ export function TerminalScreen({
   const handleRejectHostKey = () => {
     activeSession?.rejectHostKey();
   };
+
+  // A focus link (relay://?...) is handled once per arrival: its key names it
+  // by its parameters, so neither a re-render that hands over the same link
+  // nor the same link arriving again runs it a second time. Each arrival also
+  // starts a new run, which drops whatever a previous link was still doing.
+  const handledFocusLinkKeyRef = useRef<string | null>(null);
+  const focusRunRef = useRef(0);
+  // The instance the focus link in flight acts on. It stays set once that link
+  // has ended: superseding a link that is gone changes nothing.
+  const focusTargetProfileIdRef = useRef<string | null>(null);
+
+  const isFocusRunCurrent = useCallback((params: { runId: number }): boolean => {
+    const { runId } = params;
+
+    return focusRunRef.current === runId;
+  }, []);
+
+  // Ends every focus link still acting. A new arrival calls it, and so does
+  // anything the user picks in the drawer that changes what the terminal
+  // shows: each of them says what the user wants now, and a link switching a
+  // session after that would undo it. An unmount calls it too. Reconnect is
+  // not among them: it is how a parked link completes.
+  const supersedeFocusLinks = useCallback((): void => {
+    focusRunRef.current += 1;
+  }, []);
+
+  // Ends the focus links only when `profileId` is the instance they act on.
+  // Closing another instance from the drawer changes nothing the link waits
+  // for, so a link parked on its own instance stays parked.
+  const supersedeFocusLinksOf = (params: { profileId: string }): void => {
+    const { profileId } = params;
+
+    if (focusTargetProfileIdRef.current === profileId) {
+      supersedeFocusLinks();
+    }
+  };
+
+  // Waits for the terminal to settle. The on-connect attach is typed while the
+  // interactive shell may still be running its rc, so a read that answers
+  // null means no client is up yet: it is not an answer, and the terminal is
+  // read again after the interval, at most until the timeout. Then one
+  // login-shell listing, which waits out a shell startup, decides. The run is
+  // checked before every read and after every wait, so a superseded link
+  // reads no more and stops.
+  const waitForSettledTerminal = useCallback(
+    async (params: { entry: TerminalScreenRegistryEntry; runId: number }): Promise<FocusSettle> => {
+      const { entry, runId } = params;
+      const { pollIntervalMs, timeoutMs } = constant.tmux.focusSettle;
+      const deadlineAtMs = Date.now() + timeoutMs;
+      while (isFocusRunCurrent({ runId })) {
+        const read = await entry.session.readTmuxSessions();
+        if (!isFocusRunCurrent({ runId })) {
+          return { kind: 'superseded' };
+        }
+        if (read !== null) {
+          return { kind: 'listing', listed: read };
+        }
+        if (Date.now() >= deadlineAtMs) {
+          break;
+        }
+        await pauseFocusPoll({ delayMs: pollIntervalMs });
+      }
+      if (!isFocusRunCurrent({ runId })) {
+        return { kind: 'superseded' };
+      }
+      const listed = await entry.session.listTmuxSessions();
+      if (!isFocusRunCurrent({ runId })) {
+        return { kind: 'superseded' };
+      }
+
+      return { kind: 'listing', listed };
+    },
+    [isFocusRunCurrent]
+  );
+
+  // Points the terminal at an entry chosen outside the drawer, as a drawer
+  // selection does: the drawer closes. The target ref is written at once, so
+  // a launch resolution still opening the remembered instance sees the
+  // choice and keeps it.
+  const selectTerminalEntry = useCallback(
+    (params: { entry: TerminalScreenRegistryEntry }): void => {
+      const { entry } = params;
+
+      terminalTargetRef.current = entry;
+      setTerminalTarget(entry);
+      setIsDrawerOpen(false);
+      setIsSetupNeeded(false);
+      setHasCheckedProfile(true);
+    },
+    []
+  );
+
+  const fetchHostnamesById = useCallback(
+    async (params: { profiles: TerminalScreenProfile[] }): Promise<Map<string, string>> => {
+      const { profiles } = params;
+      const entries = await Promise.all(
+        profiles.map(async (profile): Promise<[string, string | null]> => {
+          return [profile.id, await hostnameStore.find({ id: profile.id })];
+        })
+      );
+
+      return new Map(
+        entries.filter((entry): entry is [string, string] => {
+          return entry[1] !== null;
+        })
+      );
+    },
+    [hostnameStore]
+  );
+
+  // The link wants tmux attached, unlike the drawer's instance row, so that
+  // the focus which follows can switch this shell's client. An instance whose
+  // connection failed earlier is started once more, the way Reconnect starts
+  // it through ensureStarted; any other running instance is taken as it is.
+  // As with the drawer, an instance that cannot be started is left alone; one
+  // without a usable credential is reported, since the link named it.
+  const startFocusEntry = useCallback(
+    async (params: { profileId: string }): Promise<FocusEntryStart> => {
+      const { profileId } = params;
+      const runningEntry = registry.find(profileId);
+      if (runningEntry !== null && runningEntry.session.status !== 'error') {
+        return { entry: runningEntry, kind: 'started' };
+      }
+      try {
+        const connectOptions = await loadConnectOptions({ id: profileId });
+        if (connectOptions === null) {
+          return { kind: 'no-credentials' };
+        }
+        const entry = await registry.ensureStarted({ connectOptions, profileId, shouldAttachTmux: true });
+
+        return { entry, kind: 'started' };
+      } catch {
+        return { kind: 'failed' };
+      }
+    },
+    [loadConnectOptions, registry]
+  );
+
+  // A switched session becomes the current and the remembered one, as it does
+  // after a session pick in the drawer.
+  const markTmuxSessionCurrent = useCallback(
+    (params: { profileId: string; sessionName: string }): void => {
+      const { profileId, sessionName } = params;
+
+      setCurrentTmuxSession(profileId, sessionName);
+      rememberLastTmuxSession(profileId, sessionName);
+    },
+    [rememberLastTmuxSession, setCurrentTmuxSession]
+  );
+
+  // Switches to the session and marks it current. For a connection the link
+  // opened, the terminal is read once the switch was made: the on-connect
+  // attach is typed into the shell, so on a loaded machine it can land after
+  // the switch and put the shell back on the previous session. Only a listing
+  // that settled decides; a second switch corrects that, and marks the session
+  // once more since the screen's own on-connect listing may have landed stale
+  // meanwhile. Every step is awaited, so the run is checked after each one: a
+  // newer link or a drawer selection in such a window owns the terminal, and
+  // a superseded link neither switches nor marks.
+  const focusAndSettleSession = useCallback(
+    async (params: {
+      entry: TerminalScreenRegistryEntry;
+      isConnectionSettled: boolean;
+      runId: number;
+      sessionName: string;
+    }): Promise<FocusSwitch> => {
+      const { entry, isConnectionSettled, runId, sessionName } = params;
+      const isFocused = await entry.session.focusTmuxSession({ sessionName });
+      if (!isFocusRunCurrent({ runId })) {
+        return 'superseded';
+      }
+      if (!isFocused) {
+        return 'refused';
+      }
+      markTmuxSessionCurrent({ profileId: entry.profileId, sessionName });
+      if (isConnectionSettled) {
+        return 'focused';
+      }
+      const settle = await waitForSettledTerminal({ entry, runId });
+      if (settle.kind === 'superseded') {
+        return 'superseded';
+      }
+      // Only a listing with a client shows another session. One that failed,
+      // or names none, says nothing about the switch: the session counts as
+      // shown, and there is nothing to tell.
+      if (!focusLinkUtil.isFocusOverridden({ listed: settle.listed, sessionName })) {
+        markTmuxSessionCurrent({ profileId: entry.profileId, sessionName });
+
+        return 'focused';
+      }
+      const isFocusedAgain = await entry.session.focusTmuxSession({ sessionName });
+      if (!isFocusRunCurrent({ runId })) {
+        return 'superseded';
+      }
+      if (!isFocusedAgain) {
+        return 'refused';
+      }
+      markTmuxSessionCurrent({ profileId: entry.profileId, sessionName });
+
+      return 'focused';
+    },
+    [isFocusRunCurrent, markTmuxSessionCurrent, waitForSettledTerminal]
+  );
+
+  // The outcome of a located session: focused, or the user told that the
+  // switch was refused, which happens when the typed attach meets a foreground
+  // program or the exec fails. A link superseded meanwhile comes back as
+  // superseded, and says nothing.
+  const focusFoundSession = useCallback(
+    async (params: {
+      entry: TerminalScreenRegistryEntry;
+      isConnectionSettled: boolean;
+      runId: number;
+      sessionName: string;
+    }): Promise<void> => {
+      const { entry, isConnectionSettled, runId, sessionName } = params;
+      const focusSwitch = await focusAndSettleSession({ entry, isConnectionSettled, runId, sessionName });
+      if (focusSwitch === 'refused') {
+        Alert.alert('Could not switch session', toSwitchFailedMessage({ sessionName }), [{ text: 'OK' }]);
+      }
+    },
+    [focusAndSettleSession]
+  );
+
+  const focusLocatedSession = useCallback(
+    async (params: {
+      entry: TerminalScreenRegistryEntry;
+      isConnectionSettled: boolean;
+      located: TmuxLocatedSession;
+      request: FocusRequest;
+      runId: number;
+    }): Promise<void> => {
+      const { entry, isConnectionSettled, located, request, runId } = params;
+      // A pid that only the folder fallback placed is a guess, so it is said
+      // before the session opens. A link without a pid uses the folder as its
+      // locator and opens silently.
+      if (request.pid !== undefined && located.matchedBy === 'cwd') {
+        Alert.alert(
+          'Located by folder',
+          toLocatedByFolderMessage({ cwd: request.cwd ?? '', pid: request.pid, sessionName: located.sessionName }),
+          [
+            {
+              onPress: () => {
+                // Said before the session opens, so the user may have moved
+                // on meanwhile: a newer link or a drawer selection owns the
+                // terminal, and this one must not switch.
+                if (!isFocusRunCurrent({ runId })) {
+                  return;
+                }
+                void focusFoundSession({ entry, isConnectionSettled, runId, sessionName: located.sessionName }).catch(() => {
+                  return undefined;
+                });
+              },
+              text: 'OK',
+            },
+          ],
+          { cancelable: false }
+        );
+        return;
+      }
+      await focusFoundSession({ entry, isConnectionSettled, runId, sessionName: located.sessionName });
+    },
+    [focusFoundSession, isFocusRunCurrent]
+  );
+
+  const focusRequestedSession = useCallback(
+    async (params: {
+      entry: TerminalScreenRegistryEntry;
+      isConnectionSettled: boolean;
+      request: FocusRequest;
+      runId: number;
+    }): Promise<void> => {
+      const { entry, isConnectionSettled, request, runId } = params;
+      // A link that names only the machine opens its instance and stops:
+      // there is no session to look for.
+      if (request.pid === undefined && request.cwd === undefined) {
+        return;
+      }
+      // The terminal settles first, whatever the age of the connection: an
+      // instance that connected a moment ago is still typing its on-connect
+      // attach. The switch then meets a client that is up and switches it,
+      // instead of typing a second attach into the pane. Nothing settled by
+      // the timeout: the switch is tried all the same.
+      const settle = await waitForSettledTerminal({ entry, runId });
+      if (settle.kind === 'superseded') {
+        return;
+      }
+      const located = await entry.session.locateTmuxSession({ cwd: request.cwd, pid: request.pid });
+      if (!isFocusRunCurrent({ runId })) {
+        return;
+      }
+      switch (located.kind) {
+        case 'found': {
+          await focusLocatedSession({ entry, isConnectionSettled, located, request, runId });
+          return;
+        }
+        case 'not-found': {
+          // The instance stays on the session it attached to on connect.
+          Alert.alert(
+            'Session not found',
+            toSessionNotFoundMessage({
+              cwd: request.cwd,
+              label: toServerDisplayNameOf(entry.connectOptions),
+              pid: request.pid,
+            })
+          );
+          return;
+        }
+        default: {
+          // The lookup itself failed: said with its message. The instance
+          // stays open, on whatever session it attached to.
+          Alert.alert('Could not locate the session', located.message, [{ text: 'OK' }]);
+          return;
+        }
+      }
+    },
+    [focusLocatedSession, isFocusRunCurrent, waitForSettledTerminal]
+  );
+
+  const runFocusRequest = useCallback(
+    async (params: { request: FocusRequest; runId: number }): Promise<void> => {
+      const { request, runId } = params;
+      const [activeProfileId, profiles] = await Promise.all([activeServerStore.find(), listProfiles()]);
+      const hostnamesById = await fetchHostnamesById({ profiles });
+      if (!isFocusRunCurrent({ runId })) {
+        return;
+      }
+      const profile = focusLinkUtil.toMatchedProfile({
+        activeProfileId,
+        hostnamesById,
+        hostname: request.hostname,
+        profiles,
+      });
+      if (profile === null) {
+        Alert.alert(
+          `No instance for "${request.hostname}"`,
+          `Open that machine as an instance once so Relay learns its name, or rename an instance to "${request.hostname}".`
+        );
+        return;
+      }
+      focusTargetProfileIdRef.current = profile.id;
+      const runningEntry = registry.find(profile.id);
+      // Only a connection that was live before this link has its on-connect
+      // attach long settled; one this link opens or restarts has not.
+      const isConnectionSettled = runningEntry !== null && runningEntry.session.status === 'connected';
+      const start = await startFocusEntry({ profileId: profile.id });
+      if (!isFocusRunCurrent({ runId })) {
+        return;
+      }
+      switch (start.kind) {
+        case 'no-credentials': {
+          Alert.alert(
+            'Cannot connect',
+            toNoCredentialMessage({ label: toServerDisplayNameOf({ host: profile.host, label: profile.label }) }),
+            [{ text: 'OK' }]
+          );
+          return;
+        }
+        case 'failed': {
+          return;
+        }
+      }
+      const { entry } = start;
+      selectTerminalEntry({ entry });
+      const isConnected = await parkFocusLinkUntilConnected({ session: entry.session });
+      if (!isConnected || !isFocusRunCurrent({ runId })) {
+        return;
+      }
+      await focusRequestedSession({ entry, isConnectionSettled, request, runId });
+    },
+    [
+      activeServerStore,
+      fetchHostnamesById,
+      focusRequestedSession,
+      isFocusRunCurrent,
+      listProfiles,
+      registry,
+      selectTerminalEntry,
+      startFocusEntry,
+    ]
+  );
+
+  useEffect(() => {
+    if (focusLink.kind === 'none' || handledFocusLinkKeyRef.current === focusLink.key) {
+      return;
+    }
+    handledFocusLinkKeyRef.current = focusLink.key;
+    if (focusLink.kind === 'invalid') {
+      Alert.alert('Invalid link', 'This Relay link is incomplete.');
+      return;
+    }
+    focusRunRef.current += 1;
+    void runFocusRequest({ request: focusLink.request, runId: focusRunRef.current }).catch(() => {
+      return undefined;
+    });
+  }, [focusLink, runFocusRequest]);
+
+  // A screen that unmounts takes its pending link with it.
+  useEffect(() => {
+    return () => {
+      supersedeFocusLinks();
+    };
+  }, [supersedeFocusLinks]);
 
   if (!hasCheckedProfile) {
     return null;
