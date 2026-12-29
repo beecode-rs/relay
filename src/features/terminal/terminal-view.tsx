@@ -9,8 +9,9 @@ import type {
   TextStyle,
 } from 'react-native';
 
+import { terminalThemeUtil } from '@/components/theme/terminal-theme';
+import type { TerminalThemeColors } from '@/components/theme/terminal-theme';
 import { constant } from '@/constants/constant';
-
 import { orderedRangeOf, rowSelectionOf, rowWidthOf } from '@/features/terminal/terminal-selection';
 import type {
   TerminalSelectionPosition,
@@ -19,7 +20,9 @@ import type {
 } from '@/features/terminal/terminal-selection';
 import { terminalViewUtil } from '@/features/terminal/terminal-view-util';
 import type { TerminalRowPiece } from '@/features/terminal/terminal-view-util';
+import { useTerminalTheme } from '@/hooks/use-terminal-theme';
 import type { TerminalMousePosition } from '@/services/terminal/key-sequences';
+import { terminalContrastUtil } from '@/services/terminal/terminal-contrast';
 import { terminalUnicodeWidthUtil } from '@/services/terminal/terminal-unicode-provider';
 import type { StyledRow, StyledSegment, TerminalSnapshot } from '@/services/terminal/terminal-serializer';
 
@@ -56,7 +59,9 @@ export type TerminalViewProps = TerminalFontProps & {
   snapshot: TerminalSnapshot;
 };
 
-type TerminalRowProps = TerminalFontProps & {
+type TerminalRowTheme = TerminalFontProps & { colors: TerminalThemeColors };
+
+type TerminalRowProps = TerminalRowTheme & {
   composedColumn: number | null;
   composedText: string | null;
   cursorColumn: number | null;
@@ -64,7 +69,7 @@ type TerminalRowProps = TerminalFontProps & {
   selection: TerminalRowSelection | null;
 };
 
-type TerminalRowChunkProps = TerminalFontProps & {
+type TerminalRowChunkProps = TerminalRowTheme & {
   columnCount: number;
   composedColumn: number | null;
   composedText: string | null;
@@ -75,19 +80,48 @@ type TerminalRowChunkProps = TerminalFontProps & {
   selection: TerminalSelectionState | null;
 };
 
-const segmentStyleOf = (segment: StyledSegment, font: TerminalFontProps): TextStyle => {
-  const foreground = segment.fgColor ?? constant.terminal.fg;
-  const background = segment.bgColor ?? constant.terminal.bg;
+// Block and powerline glyphs paint shapes, not text: where a program set the
+// background as well, shifting their color would break the shape apart.
+const SHAPE_GLYPHS_PATTERN = /^[\s\u2580-\u259f\ue0b0-\ue0d4]+$/;
+
+const toTextColor = (params: {
+  background: string;
+  color: string;
+  colors: TerminalThemeColors;
+  segment: StyledSegment;
+}): string => {
+  const { background, color, colors, segment } = params;
+  if (colors.minimumContrastRatio === null) {
+    return color;
+  }
+  if (segment.bgColor !== undefined && SHAPE_GLYPHS_PATTERN.test(segment.text)) {
+    return color;
+  }
+
+  return terminalContrastUtil.toReadableColor({ background, color, minimumRatio: colors.minimumContrastRatio });
+};
+
+const pieceStyleOf = (piece: TerminalRowPiece, theme: TerminalRowTheme): TextStyle => {
+  const { colors } = theme;
+  const { segment } = piece;
+  const foreground = segment.fgColor ?? colors.foreground;
+  const background = segment.bgColor ?? colors.background;
+  const backgroundColor = piece.backgroundColor ?? (segment.inverse ? foreground : background);
   return {
-    backgroundColor: segment.inverse ? foreground : background,
-    color: segment.inverse ? background : foreground,
+    backgroundColor,
+    color: toTextColor({
+      background: backgroundColor,
+      color: segment.inverse ? background : foreground,
+      colors,
+      segment,
+    }),
     // Bold comes from swapping to the 700 family only: also setting
     // fontWeight '700' makes Android measure the span's leading whitespace
     // with the fallback font's advance, shifting every following column left
     // (the opencode logo's fragmented rows). Italic is likewise not applied:
     // synthesizing it triggers the same collapse, so italic segments render
     // upright until an italic font cut is bundled.
-    fontFamily: segment.bold ? font.boldFontFamily : font.fontFamily,
+    fontFamily: segment.bold ? theme.boldFontFamily : theme.fontFamily,
     textDecorationLine: segment.underline ? 'underline' : 'none',
   };
 };
@@ -120,8 +154,9 @@ const isSameRowSelection = (a: TerminalRowSelection | null, b: TerminalRowSelect
   );
 };
 
-const isSameFont = (a: TerminalFontProps, b: TerminalFontProps): boolean => {
+const isSameRowTheme = (a: TerminalRowTheme, b: TerminalRowTheme): boolean => {
   return (
+    a.colors === b.colors &&
     a.fontFamily === b.fontFamily &&
     a.boldFontFamily === b.boldFontFamily &&
     a.fontSize === b.fontSize &&
@@ -131,7 +166,7 @@ const isSameFont = (a: TerminalFontProps, b: TerminalFontProps): boolean => {
 
 const areTerminalRowPropsEqual = (previous: TerminalRowProps, next: TerminalRowProps): boolean => {
   if (
-    !isSameFont(previous, next) ||
+    !isSameRowTheme(previous, next) ||
     previous.cursorColumn !== next.cursorColumn ||
     previous.composedColumn !== next.composedColumn ||
     previous.composedText !== next.composedText ||
@@ -152,21 +187,13 @@ const areTerminalRowPropsEqual = (previous: TerminalRowProps, next: TerminalRowP
   });
 };
 
-const pieceStyleOf = (piece: TerminalRowPiece, font: TerminalFontProps): TextStyle => {
-  const base = segmentStyleOf(piece.segment, font);
-  if (piece.backgroundColor === null) {
-    return base;
-  }
-  return { ...base, backgroundColor: piece.backgroundColor };
-};
-
 const TerminalRow = memo(function TerminalRow({
   composedColumn,
   composedText,
   cursorColumn,
   row,
   selection,
-  ...font
+  ...theme
 }: TerminalRowProps) {
   // The composing word is preview-only: splice it in underlined at the caret
   // column so the buffered text shows where the flushed keystrokes will land.
@@ -198,7 +225,11 @@ const TerminalRow = memo(function TerminalRow({
       ? cursorSegments.map((segment) => {
           return { backgroundColor: null, segment };
         })
-      : terminalViewUtil.splitRowForSelection({ selection, segments: cursorSegments });
+      : terminalViewUtil.splitRowForSelection({
+          selection,
+          selectionColors: theme.colors.selection,
+          segments: cursorSegments,
+        });
   return (
     <Text
       allowFontScaling={false}
@@ -206,15 +237,16 @@ const TerminalRow = memo(function TerminalRow({
       style={[
         styles.row,
         {
-          fontFamily: font.fontFamily,
-          fontSize: font.fontSize,
-          lineHeight: font.lineHeight,
+          color: theme.colors.foreground,
+          fontFamily: theme.fontFamily,
+          fontSize: theme.fontSize,
+          lineHeight: theme.lineHeight,
         },
       ]}
     >
       {pieces.map((piece, index) => {
         return (
-          <Text key={index} style={pieceStyleOf(piece, font)}>
+          <Text key={index} style={pieceStyleOf(piece, theme)}>
             {terminalViewUtil.toDisplayText(piece.segment.text)}
           </Text>
         );
@@ -234,7 +266,7 @@ const areTerminalRowChunkPropsEqual = (
     previous.columnCount === next.columnCount &&
     previous.firstLine === next.firstLine &&
     previous.rows.length === next.rows.length &&
-    isSameFont(previous, next) &&
+    isSameRowTheme(previous, next) &&
     previous.cursorLine === next.cursorLine &&
     previous.cursorColumn === next.cursorColumn &&
     previous.composedColumn === next.composedColumn &&
@@ -257,7 +289,7 @@ const TerminalRowChunk = memo(function TerminalRowChunk({
   firstLine,
   rows,
   selection,
-  ...font
+  ...theme
 }: TerminalRowChunkProps) {
   return (
     <>
@@ -270,7 +302,7 @@ const TerminalRowChunk = memo(function TerminalRowChunk({
             : rowSelectionOf(selection, line, { columnCount, rowLength: rowWidthOf(row) });
         return (
           <TerminalRow
-            {...font}
+            {...theme}
             composedColumn={isCursorRow ? composedColumn : null}
             composedText={isCursorRow ? composedText : null}
             cursorColumn={isCursorRow ? cursorColumn : null}
@@ -307,6 +339,8 @@ export function TerminalView({
   selectionMoveMode = 'relative',
   snapshot,
 }: TerminalViewProps) {
+  const { colors, scheme } = useTerminalTheme();
+  const containerStyle = containerStylesByScheme[scheme].container;
   const scrollRef = useRef<ScrollView>(null);
   const isDraggingRef = useRef(false);
   const isFollowingTailRef = useRef(true);
@@ -960,6 +994,7 @@ export function TerminalView({
     return (
       <TerminalRowChunk
         boldFontFamily={boldFontFamily}
+        colors={colors}
         columnCount={snapshot.columnCount}
         composedColumn={chunkComposedText === null ? null : snapshot.cursor.x}
         composedText={chunkComposedText}
@@ -1038,24 +1073,29 @@ export function TerminalView({
 
   if (onPress === undefined) {
     return (
-      <View style={styles.container} testID="terminal-view">
+      <View style={containerStyle} testID="terminal-view">
         {terminalSurface}
       </View>
     );
   }
 
   return (
-    <Pressable onPress={onPress} style={styles.container} testID="terminal-view">
+    <Pressable onPress={onPress} style={containerStyle} testID="terminal-view">
       {terminalSurface}
     </Pressable>
   );
 }
 
+const containerStylesByScheme = terminalThemeUtil.createStylesByScheme((colors) => {
+  return StyleSheet.create({
+    container: {
+      backgroundColor: colors.background,
+      flex: 1,
+    },
+  });
+});
+
 const styles = StyleSheet.create({
-  container: {
-    backgroundColor: constant.terminal.bg,
-    flex: 1,
-  },
   rows: {
     flexGrow: 1,
   },
@@ -1063,7 +1103,6 @@ const styles = StyleSheet.create({
     flex: 1,
   },
   row: {
-    color: constant.terminal.fg,
     flexGrow: 1,
   },
   selectionOverlay: {

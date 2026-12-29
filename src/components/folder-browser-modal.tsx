@@ -2,15 +2,13 @@ import { MaterialCommunityIcons } from '@expo/vector-icons';
 import { useEffect, useRef, useState } from 'react';
 import { Modal, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 
-import { constant } from '@/constants/constant';
+import { terminalThemeUtil } from '@/components/theme/terminal-theme';
+import type { TerminalThemeColors } from '@/components/theme/terminal-theme';
+import { useTerminalTheme } from '@/hooks/use-terminal-theme';
 import type { RemoteBrowseSession } from '@/services/terminal/remote-browse';
 import { remotePathUtil } from '@/services/terminal/remote-path-util';
 
 const BACKDROP_COLOR = 'rgba(0,0,0,0.5)';
-const CARD_BG = '#1c1c1c';
-const INPUT_BG = '#000000';
-const MUTED_COLOR = '#9e9e9e';
-const ERROR_COLOR = '#ef5350';
 
 type BrowsePhase =
   | { kind: 'connecting' }
@@ -34,6 +32,8 @@ export function FolderBrowserModal({
   onSelect,
   onConnectError,
 }: FolderBrowserModalProps) {
+  const { colors, scheme } = useTerminalTheme();
+  const styles = stylesByScheme[scheme];
   const [phase, setPhase] = useState<BrowsePhase>({ kind: 'connecting' });
   const [currentPath, setCurrentPath] = useState('/');
   const [directoryNames, setDirectoryNames] = useState<string[]>([]);
@@ -175,7 +175,7 @@ export function FolderBrowserModal({
               style={styles.dotFoldersToggle}
             >
               <MaterialCommunityIcons
-                color={isShowingDotFolders ? constant.terminal.fg : MUTED_COLOR}
+                color={isShowingDotFolders ? colors.foreground : colors.muted}
                 name={isShowingDotFolders ? 'checkbox-marked' : 'checkbox-blank-outline'}
                 size={18}
               />
@@ -202,7 +202,7 @@ export function FolderBrowserModal({
                     return [styles.row, pressed ? styles.rowPressed : null];
                   }}
                 >
-                  <MaterialCommunityIcons color={MUTED_COLOR} name="arrow-up" size={18} />
+                  <MaterialCommunityIcons color={colors.muted} name="arrow-up" size={18} />
                   <Text numberOfLines={1} style={styles.rowText}>
                     ..
                   </Text>
@@ -222,7 +222,7 @@ export function FolderBrowserModal({
                         return [styles.row, pressed ? styles.rowPressed : null];
                       }}
                     >
-                      <MaterialCommunityIcons color={MUTED_COLOR} name="folder" size={18} />
+                      <MaterialCommunityIcons color={colors.muted} name="folder" size={18} />
                       <Text numberOfLines={1} style={styles.rowText}>
                         {name}
                       </Text>
@@ -251,109 +251,113 @@ export function FolderBrowserModal({
   );
 }
 
-const styles = StyleSheet.create({
-  actions: {
-    flexDirection: 'row',
-    gap: 8,
-    justifyContent: 'flex-end',
-    marginTop: 16,
-  },
-  backdrop: {
-    alignItems: 'center',
-    backgroundColor: BACKDROP_COLOR,
-    flex: 1,
-    justifyContent: 'center',
-  },
-  backdropPressable: {
-    ...StyleSheet.absoluteFill,
-  },
-  button: {
-    borderRadius: 6,
-    paddingHorizontal: 12,
-    paddingVertical: 8,
-  },
-  buttonDisabled: {
-    opacity: 0.5,
-  },
-  buttonText: {
-    color: constant.terminal.fg,
-    fontSize: 14,
-    fontWeight: '700',
-  },
-  buttonTextMuted: {
-    color: MUTED_COLOR,
-    fontSize: 14,
-  },
-  card: {
-    backgroundColor: CARD_BG,
-    borderRadius: 8,
-    maxHeight: '80%',
-    maxWidth: 360,
-    padding: 16,
-    width: '90%',
-  },
-  currentPath: {
-    backgroundColor: INPUT_BG,
-    borderRadius: 6,
-    color: constant.terminal.fg,
-    fontFamily: 'monospace',
-    fontSize: 13,
-    marginTop: 12,
-    paddingHorizontal: 12,
-    paddingVertical: 10,
-  },
-  dotFoldersToggle: {
-    alignItems: 'center',
-    flexDirection: 'row',
-    gap: 6,
-    marginTop: 10,
-  },
-  dotFoldersToggleText: {
-    color: MUTED_COLOR,
-    fontSize: 13,
-  },
-  dotFoldersToggleTextActive: {
-    color: constant.terminal.fg,
-  },
-  errorText: {
-    color: ERROR_COLOR,
-    fontFamily: 'monospace',
-    fontSize: 13,
-    paddingVertical: 8,
-  },
-  hintText: {
-    color: MUTED_COLOR,
-    fontFamily: 'monospace',
-    fontSize: 13,
-    paddingVertical: 8,
-  },
-  list: {
-    flexGrow: 0,
-    marginTop: 8,
-  },
-  row: {
-    alignItems: 'center',
-    flexDirection: 'row',
-    paddingHorizontal: 8,
-    paddingVertical: 10,
-  },
-  rowPressed: {
-    backgroundColor: '#222222',
-    borderRadius: 6,
-  },
-  rowText: {
-    color: constant.terminal.fg,
-    flex: 1,
-    fontFamily: 'monospace',
-    fontSize: 14,
-    marginLeft: 10,
-  },
-  title: {
-    color: constant.terminal.fg,
-    fontSize: 15,
-    fontWeight: '700',
-  },
-  useButton: {
-    backgroundColor: '#222222',
-  },
-});
+const createStyles = (colors: TerminalThemeColors) => {
+  return StyleSheet.create({
+    actions: {
+      flexDirection: 'row',
+      gap: 8,
+      justifyContent: 'flex-end',
+      marginTop: 16,
+    },
+    backdrop: {
+      alignItems: 'center',
+      backgroundColor: BACKDROP_COLOR,
+      flex: 1,
+      justifyContent: 'center',
+    },
+    backdropPressable: {
+      ...StyleSheet.absoluteFill,
+    },
+    button: {
+      borderRadius: 6,
+      paddingHorizontal: 12,
+      paddingVertical: 8,
+    },
+    buttonDisabled: {
+      opacity: 0.5,
+    },
+    buttonText: {
+      color: colors.foreground,
+      fontSize: 14,
+      fontWeight: '700',
+    },
+    buttonTextMuted: {
+      color: colors.muted,
+      fontSize: 14,
+    },
+    card: {
+      backgroundColor: colors.cardBackground,
+      borderRadius: 8,
+      maxHeight: '80%',
+      maxWidth: 360,
+      padding: 16,
+      width: '90%',
+    },
+    currentPath: {
+      backgroundColor: colors.inputBackground,
+      borderRadius: 6,
+      color: colors.foreground,
+      fontFamily: 'monospace',
+      fontSize: 13,
+      marginTop: 12,
+      paddingHorizontal: 12,
+      paddingVertical: 10,
+    },
+    dotFoldersToggle: {
+      alignItems: 'center',
+      flexDirection: 'row',
+      gap: 6,
+      marginTop: 10,
+    },
+    dotFoldersToggleText: {
+      color: colors.muted,
+      fontSize: 13,
+    },
+    dotFoldersToggleTextActive: {
+      color: colors.foreground,
+    },
+    errorText: {
+      color: colors.error,
+      fontFamily: 'monospace',
+      fontSize: 13,
+      paddingVertical: 8,
+    },
+    hintText: {
+      color: colors.muted,
+      fontFamily: 'monospace',
+      fontSize: 13,
+      paddingVertical: 8,
+    },
+    list: {
+      flexGrow: 0,
+      marginTop: 8,
+    },
+    row: {
+      alignItems: 'center',
+      flexDirection: 'row',
+      paddingHorizontal: 8,
+      paddingVertical: 10,
+    },
+    rowPressed: {
+      backgroundColor: colors.pressedBackground,
+      borderRadius: 6,
+    },
+    rowText: {
+      color: colors.foreground,
+      flex: 1,
+      fontFamily: 'monospace',
+      fontSize: 14,
+      marginLeft: 10,
+    },
+    title: {
+      color: colors.foreground,
+      fontSize: 15,
+      fontWeight: '700',
+    },
+    useButton: {
+      backgroundColor: colors.pressedBackground,
+    },
+  });
+};
+
+const stylesByScheme = terminalThemeUtil.createStylesByScheme(createStyles);

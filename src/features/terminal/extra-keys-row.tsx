@@ -1,32 +1,33 @@
 import { MaterialCommunityIcons } from '@expo/vector-icons';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Pressable, StyleSheet, Text, View } from 'react-native';
+import type { PressableStateCallbackType, StyleProp, ViewStyle } from 'react-native';
 
+import { terminalThemeUtil } from '@/components/theme/terminal-theme';
+import type { TerminalThemeColors } from '@/components/theme/terminal-theme';
 import { constant } from '@/constants/constant';
 import { modifierInput } from '@/features/terminal/modifier-input';
 import type { ArmedModifier, ArmedModifiers, TerminalModifierName } from '@/features/terminal/modifier-input';
 import type { TerminalSelectionMarkerName, TerminalSelectionState } from '@/features/terminal/terminal-selection';
+import { useTerminalTheme } from '@/hooks/use-terminal-theme';
 import { keySequences } from '@/services/terminal/key-sequences';
 import type { TerminalKeyName } from '@/services/terminal/key-sequences';
 
 type ExtraKeyDefinition =
   | { kind: 'special'; key: TerminalKeyName; label: string }
-  | { kind: 'char'; char: string; label: string; longPressChar: string | null }
+  | { kind: 'char'; char: string; label: string }
   | { kind: 'modifier'; label: string; modifier: TerminalModifierName };
 
 const EXTRA_KEY_LAYER_ORDER = ['special', 'function', 'select'] as const;
 
 type ExtraKeyLayerName = (typeof EXTRA_KEY_LAYER_ORDER)[number];
 
-// A held key of this set keeps repeating until the finger lifts.
-const REPEATING_KEYS: readonly TerminalKeyName[] = ['down', 'left', 'right', 'up'];
-
 const SPECIAL_KEY_ROWS: ExtraKeyDefinition[][] = [
   [
     { kind: 'special', key: 'escape', label: 'ESC' },
     { kind: 'modifier', label: 'SHIFT', modifier: 'shift' },
-    { kind: 'char', char: '/', label: '/', longPressChar: null },
-    { kind: 'char', char: '-', label: '-', longPressChar: '|' },
+    { kind: 'char', char: '/', label: '/' },
+    { kind: 'char', char: '-', label: '-' },
     { kind: 'special', key: 'home', label: 'HOME' },
     { kind: 'special', key: 'up', label: '↑' },
     { kind: 'special', key: 'end', label: 'END' },
@@ -36,7 +37,7 @@ const SPECIAL_KEY_ROWS: ExtraKeyDefinition[][] = [
     { kind: 'special', key: 'tab', label: 'TAB' },
     { kind: 'modifier', label: 'CTRL', modifier: 'ctrl' },
     { kind: 'modifier', label: 'ALT', modifier: 'alt' },
-    { kind: 'char', char: '~', label: '~', longPressChar: null },
+    { kind: 'char', char: '~', label: '~' },
     { kind: 'special', key: 'left', label: '←' },
     { kind: 'special', key: 'down', label: '↓' },
     { kind: 'special', key: 'right', label: '→' },
@@ -112,8 +113,10 @@ const armedEntryOfKey = (
   return modifierInput.armedEntryOf(armedModifiers, definition.modifier);
 };
 
-const isRepeatingKey = (definition: ExtraKeyDefinition): boolean => {
-  return definition.kind === 'special' && REPEATING_KEYS.includes(definition.key);
+// A held key of the first layer keeps repeating until the finger lifts;
+// modifiers lock on a hold instead.
+const isRepeatingKey = (params: { definition: ExtraKeyDefinition; layerName: ExtraKeyLayerName }): boolean => {
+  return params.layerName === 'special' && params.definition.kind !== 'modifier';
 };
 
 const stickyDotTestIdOf = (modifier: TerminalModifierName): string => {
@@ -166,6 +169,8 @@ export function ExtraKeysRow({
   onWrite,
   selection,
 }: ExtraKeysRowProps) {
+  const { colors, scheme } = useTerminalTheme();
+  const styles = stylesByScheme[scheme];
   const [layerName, setLayerName] = useState<ExtraKeyLayerName>('special');
   const [wasSelecting, setWasSelecting] = useState(false);
   // Hold-to-repeat state: the wait before the first repeat, the repeat itself,
@@ -237,15 +242,20 @@ export function ExtraKeysRow({
     }, constant.keyboard.repeat.initialDelayMs);
   };
 
-  // A row that unmounts mid-hold must not keep writing to the session.
+  // An active selection always surfaces its own layer so the marker and copy
+  // keys are reachable right after a long-press starts selecting.
+  const activeLayerName = isSelecting ? 'select' : layerName;
+
+  // A held key that goes away mid-hold (the layer changes, the connection
+  // drops, the row unmounts) never sees its release, so the repeat ends here.
   useEffect(() => {
     return () => {
       stopKeyRepeat();
     };
-  }, [stopKeyRepeat]);
+  }, [activeLayerName, isConnected, stopKeyRepeat]);
 
   const handleKeyPressIn = (definition: ExtraKeyDefinition) => {
-    if (!isRepeatingKey(definition)) {
+    if (!isRepeatingKey({ definition, layerName: activeLayerName })) {
       return;
     }
     // The key goes out on touch down so a hold starts right away; the press
@@ -260,7 +270,7 @@ export function ExtraKeysRow({
   };
 
   const handleKeyPress = (definition: ExtraKeyDefinition) => {
-    if (isRepeatingKey(definition)) {
+    if (isRepeatingKey({ definition, layerName: activeLayerName })) {
       // A touch already sent the key on touch down. Only a screen-reader
       // activation arrives as a press without a press-in before it.
       if (isKeySentOnPressInRef.current) {
@@ -278,10 +288,6 @@ export function ExtraKeysRow({
   };
 
   const handleKeyLongPress = (definition: ExtraKeyDefinition) => {
-    if (definition.kind === 'char' && definition.longPressChar !== null) {
-      writeSequence(definition.longPressChar);
-      return;
-    }
     if (definition.kind === 'modifier') {
       onModifierLongPress(definition.modifier);
     }
@@ -291,9 +297,12 @@ export function ExtraKeysRow({
     setLayerName(nextLayerName(layerName));
   };
 
-  // An active selection always surfaces its own layer so the marker and copy
-  // keys are reachable right after a long-press starts selecting.
-  const activeLayerName = isSelecting ? 'select' : layerName;
+  // Every key lights up while it is pressed, in the color of an armed modifier.
+  const toPressableStyle = (...keyStyles: StyleProp<ViewStyle>[]) => {
+    return ({ pressed }: PressableStateCallbackType): StyleProp<ViewStyle> => {
+      return [...keyStyles, pressed && styles.keyActive];
+    };
+  };
 
   return (
     <View style={[styles.bar, isLandscape && styles.barLandscape]} testID="extra-keys-bar">
@@ -306,7 +315,7 @@ export function ExtraKeysRow({
               accessibilityLabel={selection === null ? 'Start selection' : 'Cancel selection'}
               accessibilityRole="button"
               onPress={onSelectionToggle}
-              style={[styles.key, styles.selectionKey, isLandscape && styles.keyLandscape]}
+              style={toPressableStyle(styles.key, styles.selectionKey, isLandscape && styles.keyLandscape)}
             >
               <Text style={styles.keyLabel}>{selection === null ? 'SELECT' : 'CANCEL'}</Text>
             </Pressable>
@@ -317,13 +326,13 @@ export function ExtraKeysRow({
               onPress={() => {
                 onSelectionMarkerTap('from');
               }}
-              style={[
+              style={toPressableStyle(
                 styles.key,
                 styles.selectionKey,
                 isLandscape && styles.keyLandscape,
                 selection?.activeMarker === 'from' && styles.keyActive,
-                selection === null && styles.keyDisabled,
-              ]}
+                selection === null && styles.keyDisabled
+              )}
             >
               <Text style={styles.keyLabel}>FROM</Text>
             </Pressable>
@@ -334,13 +343,13 @@ export function ExtraKeysRow({
               onPress={() => {
                 onSelectionMarkerTap('to');
               }}
-              style={[
+              style={toPressableStyle(
                 styles.key,
                 styles.selectionKey,
                 isLandscape && styles.keyLandscape,
                 selection?.activeMarker === 'to' && styles.keyActive,
-                selection === null && styles.keyDisabled,
-              ]}
+                selection === null && styles.keyDisabled
+              )}
             >
               <Text style={styles.keyLabel}>TO</Text>
             </Pressable>
@@ -349,12 +358,12 @@ export function ExtraKeysRow({
               accessibilityRole="button"
               disabled={selection === null || !isSelectionAcceptable}
               onPress={onSelectionAccept}
-              style={[
+              style={toPressableStyle(
                 styles.key,
                 styles.selectionKey,
                 isLandscape && styles.keyLandscape,
-                (selection === null || !isSelectionAcceptable) && styles.keyDisabled,
-              ]}
+                (selection === null || !isSelectionAcceptable) && styles.keyDisabled
+              )}
             >
               <Text style={styles.keyLabel}>COPY</Text>
             </Pressable>
@@ -364,7 +373,7 @@ export function ExtraKeysRow({
             return (
               <View key={rowIndex} style={[styles.keyRow, isLandscape && styles.keyColumn]}>
                 {row.map((definition) => {
-                  const isRepeating = isRepeatingKey(definition);
+                  const isRepeating = isRepeatingKey({ definition, layerName: activeLayerName });
                   const armedEntry = armedEntryOfKey(definition, armedModifiers);
                   // The tint alone cannot tell a sticky modifier from a
                   // one-shot one, so a sticky one carries a dot for as long
@@ -389,12 +398,12 @@ export function ExtraKeysRow({
                         handleKeyPressIn(definition);
                       }}
                       onPressOut={handleKeyPressOut}
-                      style={[
+                      style={toPressableStyle(
                         styles.key,
                         isLandscape && styles.keyLandscape,
                         armedEntry !== undefined && styles.keyActive,
-                        !isConnected && styles.keyDisabled,
-                      ]}
+                        !isConnected && styles.keyDisabled
+                      )}
                     >
                       <Text adjustsFontSizeToFit numberOfLines={1} style={styles.keyLabel}>
                         {definition.label}
@@ -418,10 +427,10 @@ export function ExtraKeysRow({
           accessibilityLabel="Toggle keyboard"
           accessibilityRole="button"
           onPress={onToggleKeyboard}
-          style={styles.utilityKey}
+          style={toPressableStyle(styles.utilityKey)}
         >
           <MaterialCommunityIcons
-            color={constant.terminal.fg}
+            color={colors.foreground}
             name={keyboardIconNameOf(isKeyboardVisible)}
             size={18}
           />
@@ -430,10 +439,10 @@ export function ExtraKeysRow({
           accessibilityLabel="Extra key layers"
           accessibilityRole="button"
           onPress={handleLayerToggle}
-          style={styles.utilityKey}
+          style={toPressableStyle(styles.utilityKey)}
         >
           <MaterialCommunityIcons
-            color={constant.terminal.fg}
+            color={colors.foreground}
             name={layerIconNameOf(activeLayerName)}
             size={18}
           />
@@ -451,80 +460,84 @@ const KEY_GAP = 2;
 // so this keeps every layer the same height.
 const SELECTION_KEY_HEIGHT = KEY_HEIGHT * 2 + KEY_GAP;
 
-const styles = StyleSheet.create({
-  bar: {
-    backgroundColor: '#111111',
-    flexDirection: 'row',
-    gap: KEY_GAP,
-    paddingBottom: 4,
-    paddingHorizontal: 2,
-  },
-  barLandscape: {
-    flexDirection: 'column',
-  },
-  keyRows: {
-    flex: 1,
-  },
-  keyRowsLandscape: {
-    flexDirection: 'row',
-    gap: KEY_GAP,
-  },
-  keyRow: {
-    flexDirection: 'row',
-    gap: KEY_GAP,
-    marginTop: KEY_GAP,
-  },
-  keyColumn: {
-    flex: 1,
-    flexDirection: 'column',
-  },
-  utilityColumn: {
-    flexDirection: 'column',
-    gap: KEY_GAP,
-    marginTop: KEY_GAP,
-    width: 52,
-  },
-  utilityRow: {
-    flexDirection: 'row',
-    width: '100%',
-  },
-  utilityKey: {
-    alignItems: 'center',
-    backgroundColor: '#2b2b2b',
-    flex: 1,
-    height: KEY_HEIGHT,
-    justifyContent: 'center',
-  },
-  key: {
-    alignItems: 'center',
-    backgroundColor: '#2b2b2b',
-    flex: 1,
-    height: KEY_HEIGHT,
-    justifyContent: 'center',
-  },
-  selectionKey: {
-    height: SELECTION_KEY_HEIGHT,
-  },
-  keyLandscape: {
-    width: 52,
-  },
-  keyActive: {
-    backgroundColor: '#5c5c8a',
-  },
-  keyDisabled: {
-    opacity: 0.4,
-  },
-  keyLabel: {
-    color: constant.terminal.fg,
-    fontSize: 13,
-  },
-  stickyDot: {
-    backgroundColor: constant.terminal.fg,
-    borderRadius: 3,
-    height: 6,
-    position: 'absolute',
-    right: 5,
-    top: 5,
-    width: 6,
-  },
-});
+const createStyles = (colors: TerminalThemeColors) => {
+  return StyleSheet.create({
+    bar: {
+      backgroundColor: colors.barBackground,
+      flexDirection: 'row',
+      gap: KEY_GAP,
+      paddingBottom: 4,
+      paddingHorizontal: 2,
+    },
+    barLandscape: {
+      flexDirection: 'column',
+    },
+    keyRows: {
+      flex: 1,
+    },
+    keyRowsLandscape: {
+      flexDirection: 'row',
+      gap: KEY_GAP,
+    },
+    keyRow: {
+      flexDirection: 'row',
+      gap: KEY_GAP,
+      marginTop: KEY_GAP,
+    },
+    keyColumn: {
+      flex: 1,
+      flexDirection: 'column',
+    },
+    utilityColumn: {
+      flexDirection: 'column',
+      gap: KEY_GAP,
+      marginTop: KEY_GAP,
+      width: 52,
+    },
+    utilityRow: {
+      flexDirection: 'row',
+      width: '100%',
+    },
+    utilityKey: {
+      alignItems: 'center',
+      backgroundColor: colors.keyBackground,
+      flex: 1,
+      height: KEY_HEIGHT,
+      justifyContent: 'center',
+    },
+    key: {
+      alignItems: 'center',
+      backgroundColor: colors.keyBackground,
+      flex: 1,
+      height: KEY_HEIGHT,
+      justifyContent: 'center',
+    },
+    selectionKey: {
+      height: SELECTION_KEY_HEIGHT,
+    },
+    keyLandscape: {
+      width: 52,
+    },
+    keyActive: {
+      backgroundColor: colors.keyActiveBackground,
+    },
+    keyDisabled: {
+      opacity: 0.4,
+    },
+    keyLabel: {
+      color: colors.foreground,
+      fontSize: 13,
+    },
+    stickyDot: {
+      backgroundColor: colors.foreground,
+      borderRadius: 3,
+      height: 6,
+      position: 'absolute',
+      right: 5,
+      top: 5,
+      width: 6,
+    },
+  });
+};
+
+const stylesByScheme = terminalThemeUtil.createStylesByScheme(createStyles);

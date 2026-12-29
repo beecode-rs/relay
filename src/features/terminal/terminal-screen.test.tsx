@@ -117,7 +117,7 @@ type FakeSession = TerminalScreenSession & {
   acceptedHostKeyCount: number;
   captureTmuxPaneCalls: number;
   clickedCells: TerminalMousePosition[];
-  clonedTmuxSessions: { nextSessionName: string; sessionName: string }[];
+  clonedTmuxSessions: { nextSessionName: string; sessionName: string; startPath?: string }[];
   createdTmuxSessions: { sessionName: string; startPath?: string }[];
   detachedTmuxCount: number;
   dismissedTmuxPromptCount: number;
@@ -249,7 +249,10 @@ const createFakeSession = (
       return true;
     },
     clonedTmuxSessions: [],
-    async cloneTmuxSession(params: { nextSessionName: string; sessionName: string }) {
+    async readTmuxSessionPath() {
+      return '/srv/app';
+    },
+    async cloneTmuxSession(params: { nextSessionName: string; sessionName: string; startPath?: string }) {
       this.clonedTmuxSessions.push(params);
       this.tmuxSessions = [...this.tmuxSessions, params.nextSessionName];
 
@@ -2095,9 +2098,19 @@ describe('TerminalScreen instance management', () => {
     await fireEvent.press(screen.getByRole('button', { name: 'Instances' }));
   };
 
-  it('lists a saved but unconnected instance and starts it on select', async () => {
+  const renderWithUnconnectedInstance = async (params: {
+    credentialsForB?: SshConnectOptions | null;
+    startState: TerminalSessionState;
+  }) => {
+    const { credentialsForB = CONNECT_OPTIONS_B, startState } = params;
     const sessionA = createFakeSession('connected', CONNECT_OPTIONS);
     const sessionB = createFakeSession('idle');
+    sessionB.tmuxSessions = ['solo'];
+    // The real start resolves once the connection attempt is over.
+    sessionB.start = async (options) => {
+      sessionB.started.push(options);
+      sessionB.emitState(startState);
+    };
     const registry = createLazyRegistry(
       {
         [PROFILE_ID]: { connectOptions: CONNECT_OPTIONS, session: sessionA },
@@ -2107,11 +2120,21 @@ describe('TerminalScreen instance management', () => {
     );
     const ensureStartedSpy = jest.spyOn(registry, 'ensureStarted');
     await renderInstanceScreen({
-      loader: loaderByProfile({ [PROFILE_B]: CONNECT_OPTIONS_B, [PROFILE_ID]: CONNECT_OPTIONS }),
+      loader: loaderByProfile({
+        [PROFILE_ID]: CONNECT_OPTIONS,
+        ...(credentialsForB === null ? {} : { [PROFILE_B]: credentialsForB }),
+      }),
       registry,
     });
     await openDrawer();
-    expect(screen.getByTestId(`servers-drawer-server-${PROFILE_B}`)).toBeTruthy();
+
+    return { ensureStartedSpy, sessionA, sessionB };
+  };
+
+  it('connects an unconnected instance in place and switches only once its session is picked', async () => {
+    const { ensureStartedSpy, sessionA, sessionB } = await renderWithUnconnectedInstance({
+      startState: { status: 'connected' },
+    });
     // Listed by name only: an instance that is not connected has no rows under it.
     expect(screen.getByLabelText('Connect instance beta')).toBeTruthy();
     expect(screen.queryByText('Not connected')).toBeNull();
@@ -2119,21 +2142,94 @@ describe('TerminalScreen instance management', () => {
     await fireEvent.press(screen.getByTestId(`servers-drawer-server-${PROFILE_B}`));
 
     await waitFor(() => {
-      expect(sessionB.started).toHaveLength(1);
+      expect(screen.getByTestId(`tmux-session-row-${PROFILE_B}-solo`)).toBeTruthy();
     });
-    // The instance view wants the raw shell, so the fresh connection skips the tmux auto-attach.
+    // The session is picked next, so the fresh connection skips the tmux auto-attach.
     expect(ensureStartedSpy).toHaveBeenCalledWith({
       connectOptions: CONNECT_OPTIONS_B,
       profileId: PROFILE_B,
       shouldAttachTmux: false,
     });
-    // The instance row is the "machine" view: tmux is detached to the raw shell.
-    await waitFor(() => {
-      expect(sessionB.detachedTmuxCount).toBe(1);
-    });
+    expect(screen.getByTestId('servers-drawer')).toBeTruthy();
+    expect(sessionB.focusedTmuxSessions).toEqual([]);
+    sessionB.focusTmuxSession = async ({ sessionName }) => {
+      sessionB.focusedTmuxSessions.push(sessionName);
+      sessionB.tmuxCurrentSessionName = sessionName;
+
+      return true;
+    };
+    // The terminal behind the drawer still belongs to the first instance.
+    expect(
+      screen.getByTestId(`servers-drawer-server-${PROFILE_ID}`).props.accessibilityState.selected
+    ).toBe(true);
+    expect(sessionA.detachedTmuxCount).toBe(0);
+
+    await fireEvent.press(screen.getByTestId(`tmux-session-row-${PROFILE_B}-solo`));
+
+    expect(sessionB.focusedTmuxSessions).toEqual(['solo']);
     await waitFor(() => {
       expect(screen.queryByTestId('servers-drawer')).toBeNull();
     });
+    await waitFor(() => {
+      expect(screen.getByText('solo - beta')).toBeTruthy();
+    });
+  });
+
+  it('shows the terminal when a connection started from the drawer fails', async () => {
+    await renderWithUnconnectedInstance({
+      startState: { error: { code: 'connect-failed', message: 'timed out' }, status: 'error' } as TerminalSessionState,
+    });
+    await fireEvent.press(screen.getByTestId(`servers-drawer-server-${PROFILE_B}`));
+
+    await waitFor(() => {
+      expect(screen.queryByTestId('servers-drawer')).toBeNull();
+    });
+    expect(screen.getByText('Connection failed: timed out')).toBeTruthy();
+    expect(screen.getByText('Reconnect')).toBeTruthy();
+  });
+
+  it('leaves the terminal alone when the drawer was closed before the connection failed', async () => {
+    const { sessionB } = await renderWithUnconnectedInstance({ startState: { status: 'connecting' } });
+    const gate: { open(): void } = {
+      open: () => {
+        return;
+      },
+    };
+    sessionB.start = async () => {
+      sessionB.emitState({ status: 'connecting' });
+      await new Promise<void>((resolve) => {
+        gate.open = resolve;
+      });
+      sessionB.emitState({ status: 'error' });
+    };
+    await fireEvent.press(screen.getByTestId(`servers-drawer-server-${PROFILE_B}`));
+    await fireEvent.press(screen.getAllByLabelText('Close instances drawer')[0]);
+    await act(async () => {
+      gate.open();
+    });
+
+    expect(screen.queryByText(/Connection failed/)).toBeNull();
+    expect(screen.getByText('example.com')).toBeTruthy();
+  });
+
+  it('tells when an instance picked in the drawer has no usable credential', async () => {
+    const alertSpy = jest.spyOn(Alert, 'alert').mockImplementation(() => {
+      return;
+    });
+    const { sessionB } = await renderWithUnconnectedInstance({
+      credentialsForB: null,
+      startState: { status: 'connected' },
+    });
+    await fireEvent.press(screen.getByTestId(`servers-drawer-server-${PROFILE_B}`));
+
+    await waitFor(() => {
+      expect(alertSpy).toHaveBeenCalledTimes(1);
+    });
+    expect(alertSpy.mock.calls[0]?.[0]).toBe('Cannot connect');
+    expect(alertSpy.mock.calls[0]?.[1]).toContain('beta');
+    expect(sessionB.started).toEqual([]);
+    expect(screen.getByTestId('servers-drawer')).toBeTruthy();
+    alertSpy.mockRestore();
   });
 
   it('opens the edit form from the instance menu', async () => {
@@ -2253,8 +2349,13 @@ describe('TerminalScreen instance management', () => {
     });
     await fireEvent.press(screen.getByTestId(`servers-drawer-session-menu-${PROFILE_ID}-work`));
     await fireEvent.press(screen.getByTestId(`servers-drawer-clone-${PROFILE_ID}-work`));
+    expect(sessionA.clonedTmuxSessions).toEqual([]);
+    await fireEvent.changeText(screen.getByTestId('tmux-clone-session-path-input'), '/srv/other');
+    await fireEvent.press(screen.getByText('Clone'));
 
-    expect(sessionA.clonedTmuxSessions).toEqual([{ nextSessionName: 'work-01', sessionName: 'work' }]);
+    expect(sessionA.clonedTmuxSessions).toEqual([
+      { nextSessionName: 'work-01', sessionName: 'work', startPath: '/srv/other' },
+    ]);
     await waitFor(() => {
       expect(screen.getByText('work-01')).toBeTruthy();
     });

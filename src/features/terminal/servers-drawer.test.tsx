@@ -506,12 +506,80 @@ describe('ServersDrawer session menu', () => {
     expect(onRenameSession).toHaveBeenCalledWith('profile-b', 'solo', 'fresh');
   });
 
-  it('clones the session', async () => {
-    const onCloneSession = jest.fn();
-    const props = createProps({ onCloneSession });
-    const view = await openSessionMenu(props, 'profile-b', 'solo');
-    await fireEvent.press(view.getByTestId('servers-drawer-clone-profile-b-solo'));
-    expect(onCloneSession).toHaveBeenCalledWith('profile-b', 'solo');
+  describe('clone', () => {
+    const openClonePrompt = async (overrides: Partial<ServersDrawerProps> = {}) => {
+      const onCloneSession = jest.fn();
+      const props = createProps({
+        onCloneSession,
+        openBrowseSession: async () => {
+          return {
+            listDirectories: async () => {
+              return ['my.app'];
+            },
+            disconnect: () => {
+              return;
+            },
+          };
+        },
+        readSessionPath: async () => {
+          return '/srv/solo';
+        },
+        ...overrides,
+      });
+      const view = await openSessionMenu(props, 'profile-b', 'solo');
+      await fireEvent.press(view.getByTestId('servers-drawer-clone-profile-b-solo'));
+
+      return { onCloneSession, view };
+    };
+
+    const chooseFolder = async (view: RenderResult) => {
+      await fireEvent.press(view.getByLabelText('Browse remote folders'));
+      await fireEvent.press(view.getByText('my.app'));
+      await fireEvent.press(view.getByText('Use this folder'));
+    };
+
+    it('asks for the name and folder first, prefilled from the source session', async () => {
+      const { onCloneSession, view } = await openClonePrompt();
+      expect(onCloneSession).not.toHaveBeenCalled();
+      expect(view.getByTestId('tmux-clone-session-name-input').props.value).toBe('solo-01');
+      expect(view.getByTestId('tmux-clone-session-path-input').props.placeholder).toBe('/srv/solo');
+      await fireEvent.press(view.getByText('Clone'));
+      expect(onCloneSession).toHaveBeenCalledWith('profile-b', 'solo', 'solo-01', '');
+      expect(view.queryByTestId('tmux-clone-session-name-input')).toBeNull();
+    });
+
+    it('clones nothing when cancelled', async () => {
+      const { onCloneSession, view } = await openClonePrompt();
+      await fireEvent.press(view.getByText('Cancel'));
+      expect(onCloneSession).not.toHaveBeenCalled();
+      expect(view.queryByTestId('tmux-clone-session-name-input')).toBeNull();
+    });
+
+    it('names a clone with a cleared name after the chosen folder', async () => {
+      const { onCloneSession, view } = await openClonePrompt();
+      await fireEvent.press(view.getByLabelText('Clear session name'));
+      expect(view.getByTestId('tmux-clone-session-name-input').props.value).toBe('');
+      expect(view.queryByLabelText('Clear session name')).toBeNull();
+      await chooseFolder(view);
+      expect(view.getByTestId('tmux-clone-session-name-input').props.value).toBe('my_app');
+      await fireEvent.press(view.getByText('Clone'));
+      expect(onCloneSession).toHaveBeenCalledWith('profile-b', 'solo', 'my_app', '/srv/solo/my.app');
+    });
+
+    it('keeps a name that was not cleared when a folder is chosen', async () => {
+      const { onCloneSession, view } = await openClonePrompt();
+      await chooseFolder(view);
+      await fireEvent.press(view.getByText('Clone'));
+      expect(onCloneSession).toHaveBeenCalledWith('profile-b', 'solo', 'solo-01', '/srv/solo/my.app');
+    });
+
+    it('refuses a name that is already taken', async () => {
+      const { onCloneSession, view } = await openClonePrompt();
+      await fireEvent.changeText(view.getByTestId('tmux-clone-session-name-input'), 'solo');
+      await fireEvent.press(view.getByText('Clone'));
+      expect(view.getByText('A session named "solo" already exists')).toBeTruthy();
+      expect(onCloneSession).not.toHaveBeenCalled();
+    });
   });
 
   it('asks to confirm before killing a session', async () => {

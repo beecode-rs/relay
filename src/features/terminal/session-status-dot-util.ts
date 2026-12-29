@@ -97,7 +97,9 @@ export const sessionStatusDotUtil = {
 
   // A round border with per-side colors splits along the diagonals, so the
   // top and right sides against the bottom and left give a half-and-half ring.
-  toRingColors(params: { ring: SessionDotRing }): SessionDotRingColors {
+  // detachedColor: the ring of a session nobody is attached to, which has to
+  // stay faint on the theme it is drawn on.
+  toRingColors(params: { detachedColor?: string; ring: SessionDotRing }): SessionDotRingColors {
     switch (params.ring) {
       case 'app':
         return sessionStatusDotUtil._toUniformRing(sessionDotColor.green);
@@ -111,7 +113,7 @@ export const sessionStatusDotUtil = {
       case 'elsewhere':
         return sessionStatusDotUtil._toUniformRing(sessionDotColor.orange);
       case 'none':
-        return sessionStatusDotUtil._toUniformRing(sessionDotColor.grey);
+        return sessionStatusDotUtil._toUniformRing(params.detachedColor ?? sessionDotColor.grey);
       default:
         throw new Error(`Unsupported session dot ring: ${String(params.ring)}`);
     }

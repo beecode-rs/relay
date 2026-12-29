@@ -1,10 +1,12 @@
 import { constant } from '@/constants/constant';
+import { remotePathUtil } from '@/services/terminal/remote-path-util';
 import { tmuxClientUtil } from '@/services/terminal/tmux-client';
 
 const SAFE_WORD_PATTERN = /^[A-Za-z0-9_@%+=,.:-]+$/;
 const DEFAULT_SESSION_NAME_PATTERN = /^s-(\d+)$/;
 const TRAILING_NUMBER_PATTERN = /-(\d+)$/;
 const WHOLE_NUMBER_PATTERN = /^\d+$/;
+const FORBIDDEN_SESSION_NAME_CHARS_PATTERN = /[.:]/g;
 const FOCUS_SWITCHED_MARKER = 'tmux-focus=switched';
 const FOCUS_DETACHED_MARKER = 'tmux-focus=detached';
 const DETACH_DETACHED_MARKER = 'tmux-detach=detached';
@@ -252,6 +254,18 @@ export const tmuxAttachUtil = {
     }, startNumber);
 
     return `${familyPrefix}${String(nextNumber).padStart(minWidth, '0')}`;
+  },
+
+  // A session named after the last folder of a path. tmux forbids '.' and ':'
+  // in names and writes '_' for them itself. Null for the root, which has no
+  // folder name.
+  toFolderSessionName(params: { path: string }): string | null {
+    const folderName = remotePathUtil.toParts({ path: params.path }).at(-1);
+    if (folderName === undefined) {
+      return null;
+    }
+
+    return folderName.replace(FORBIDDEN_SESSION_NAME_CHARS_PATTERN, '_');
   },
 
   // Runs one command on this shell's tmux client and another when the shell

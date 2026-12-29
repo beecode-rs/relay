@@ -1,6 +1,8 @@
 import { act, fireEvent, render, screen } from '@testing-library/react-native';
 import { ScrollView, StyleSheet } from 'react-native';
 
+import { terminalThemeColors } from '@/components/theme/terminal-theme';
+import { ThemePreferenceProvider } from '@/components/theme/theme-context';
 import { constant } from '@/constants/constant';
 import type { TerminalSelectionPosition, TerminalSelectionState } from '@/features/terminal/terminal-selection';
 import { TerminalView } from '@/features/terminal/terminal-view';
@@ -232,6 +234,55 @@ describe('TerminalView', () => {
     expect(emphasized.props.style.fontWeight).toBeUndefined();
     expect(emphasized.props.style.textDecorationLine).toBe('underline');
     expect(countTextNodes(view.toJSON())).toBe(7);
+  });
+
+  describe('in the light theme', () => {
+    const renderLight = async (segments: StyledSegment[]) => {
+      const storage = {
+        readPreference: async () => {
+          return JSON.stringify({ scheme: 'light' });
+        },
+        writePreference: async () => {
+          return;
+        },
+      };
+      await render(
+        <ThemePreferenceProvider storage={storage}>
+          <TerminalView
+            isCursorVisible={false}
+            snapshot={{ ...buildSnapshot({ x: 0, y: 0 }), rows: [{ segments }] }}
+            {...FONT}
+          />
+        </ThemePreferenceProvider>
+      );
+    };
+    const styleOf = (text: string) => {
+      return screen.getByText(text).props.style;
+    };
+
+    it('draws default text dark on a light background', async () => {
+      await renderLight([segment({ text: 'plain' })]);
+      expect(StyleSheet.flatten(screen.getByTestId('terminal-view').props.style).backgroundColor).toBe('#ffffff');
+      expect(styleOf('plain').backgroundColor).toBe('#ffffff');
+      expect(styleOf('plain').color).toBe(terminalThemeColors.light.foreground);
+    });
+
+    it('darkens a color picked for a dark screen and keeps one that reads well', async () => {
+      await renderLight([
+        segment({ fgColor: '#cdcd00', text: 'yellow' }),
+        segment({ fgColor: '#cd0000', text: 'red' }),
+        segment({ bgColor: '#000000', fgColor: '#e5e5e5', text: 'block' }),
+      ]);
+      expect(styleOf('yellow').color).not.toBe('#cdcd00');
+      expect(styleOf('red').color).toBe('#cd0000');
+      expect(styleOf('block').color).toBe('#e5e5e5');
+      expect(styleOf('block').backgroundColor).toBe('#000000');
+    });
+
+    it('keeps the color of shapes a program drew on its own background', async () => {
+      await renderLight([segment({ bgColor: '#ffffff', fgColor: '#e5e5e5', text: '▀▄' })]);
+      expect(styleOf('▀▄').color).toBe('#e5e5e5');
+    });
   });
 
   it('renders the cursor cell inverse on its row', async () => {
@@ -1888,6 +1939,7 @@ describe('splitRowForSelection', () => {
 
   it('splits segments into colored pieces at the selection bounds', () => {
     const pieces = terminalViewUtil.splitRowForSelection({
+      selectionColors: constant.terminal.selection,
       segments: [segment({ text: 'hello ' }), segment({ text: 'red' })],
       selection: rowSelection(2, 6),
     });
@@ -1904,6 +1956,7 @@ describe('splitRowForSelection', () => {
 
   it('paints the marker cells on a full-row selection', () => {
     const pieces = terminalViewUtil.splitRowForSelection({
+      selectionColors: constant.terminal.selection,
       segments: [segment({ text: 'abc' })],
       selection: rowSelection(0, 2),
     });
@@ -1918,6 +1971,7 @@ describe('splitRowForSelection', () => {
 
   it('pads blanks up to a marker that sits past the row text', () => {
     const pieces = terminalViewUtil.splitRowForSelection({
+      selectionColors: constant.terminal.selection,
       segments: [segment({ text: 'plain u' })],
       selection: { ...rowSelection(6, 12), activeMarker: 'to' },
     });
@@ -1933,6 +1987,7 @@ describe('splitRowForSelection', () => {
 
   it('pads an empty row up to the marker on it', () => {
     const pieces = terminalViewUtil.splitRowForSelection({
+      selectionColors: constant.terminal.selection,
       segments: [],
       selection: { activeMarker: 'from', endColumn: 3, fromMarkerColumn: null, startColumn: 0, toMarkerColumn: 3 },
     });

@@ -23,6 +23,8 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { constant } from '@/constants/constant';
 import { useOptionalTerminalPreference } from '@/components/terminal-preference-context';
+import { terminalThemeUtil } from '@/components/theme/terminal-theme';
+import type { TerminalThemeColors } from '@/components/theme/terminal-theme';
 import { charMetrics } from '@/features/terminal/char-metrics';
 import { ExtraKeysRow } from '@/features/terminal/extra-keys-row';
 import { FloatingButton } from '@/features/terminal/floating-button';
@@ -40,6 +42,7 @@ import { useTerminalSelection } from '@/features/terminal/use-terminal-selection
 import { useTerminalSnapshot } from '@/features/terminal/use-terminal-snapshot';
 import { useTmuxStatusPolling } from '@/features/terminal/use-tmux-status-polling';
 import { useIsAppActive } from '@/hooks/use-is-app-active';
+import { useTerminalTheme } from '@/hooks/use-terminal-theme';
 import { serverConnectOptions } from '@/services/connection/connect-options';
 import { serverHostnameStore as defaultHostnameStore } from '@/services/connection/server-hostname-store';
 import type { ServerHostnameStore } from '@/services/connection/server-hostname-store';
@@ -64,7 +67,6 @@ import type {
 import { DEFAULT_TERMINAL_PREFERENCE } from '@/services/terminal/terminal-preference';
 import type { FontSizeStepDirection } from '@/services/terminal/terminal-preference';
 import { TerminalPreferenceService } from '@/services/terminal/terminal-preference-service';
-import { tmuxAttachUtil } from '@/services/terminal/tmux-attach';
 import type { TmuxPaneDocument } from '@/services/terminal/tmux-pane-document';
 import type { SshConnectOptions } from '@/services/terminal/ssh-terminal-types';
 
@@ -89,6 +91,7 @@ export type TerminalScreenSession = Pick<
   | 'listTmuxSessions'
   | 'locateTmuxSession'
   | 'pollTmuxSessionStatuses'
+  | 'readTmuxSessionPath'
   | 'readTmuxSessions'
   | 'rejectHostKey'
   | 'renameTmuxSession'
@@ -330,6 +333,8 @@ type TerminalStatusViewProps = {
 };
 
 function TerminalStatusView({ onAcceptHostKey, onEdit, onRejectHostKey, onReconnect, state }: TerminalStatusViewProps) {
+  const { scheme } = useTerminalTheme();
+  const styles = stylesByScheme[scheme];
   const isReconnectable = state.status === 'closed' || state.status === 'error';
   const hasPendingHostKey = state.pendingHostKey !== undefined;
   return (
@@ -381,6 +386,8 @@ export function TerminalScreen({
   focusLink = NO_FOCUS_LINK,
   hostnameStore = defaultHostnameStore,
 }: TerminalScreenProps) {
+  const { colors, scheme } = useTerminalTheme();
+  const styles = stylesByScheme[scheme];
   const [isFontsLoaded] = useFonts({ JetBrainsMono_400Regular, JetBrainsMono_700Bold });
   const [hasCheckedProfile, setHasCheckedProfile] = useState(false);
   const [isSetupNeeded, setIsSetupNeeded] = useState(false);
@@ -443,6 +450,13 @@ export function TerminalScreen({
   useEffect(() => {
     terminalTargetRef.current = terminalTarget;
   }, [terminalTarget]);
+
+  // Read by a drawer connect once it settles: the user may have closed the
+  // drawer while the connection was opening.
+  const isDrawerOpenRef = useRef(false);
+  useEffect(() => {
+    isDrawerOpenRef.current = isDrawerOpen;
+  }, [isDrawerOpen]);
 
   // The drawer lists every saved instance, connected or not, so the profile
   // list is reloaded whenever it can change: focus (add/edit/remove return)
@@ -870,7 +884,7 @@ export function TerminalScreen({
   );
 
   const refreshTmuxListing = useCallback(
-    (targetProfileId: string) => {
+    async (targetProfileId: string): Promise<void> => {
       const entry = registry.find(targetProfileId);
       if (entry === null) {
         return;
@@ -884,7 +898,7 @@ export function TerminalScreen({
           },
         };
       });
-      void entry.session
+      await entry.session
         .listTmuxSessions()
         .then((result) => {
           applyTmuxListResult(targetProfileId, result);
@@ -975,9 +989,13 @@ export function TerminalScreen({
     void reloadProfiles();
     registry.list().forEach((entry) => {
       if (entry.session.status === 'connected') {
-        refreshTmuxListing(entry.profileId);
+        void refreshTmuxListing(entry.profileId);
       }
     });
+  };
+
+  const handleDrawerRefreshServer = (targetProfileId: string) => {
+    void refreshTmuxListing(targetProfileId);
   };
 
   const handleCloseDrawer = () => {
@@ -1004,49 +1022,79 @@ export function TerminalScreen({
     router.push({ params: { id: targetProfileId }, pathname: '/connect' });
   };
 
-  // Selecting an instance row shows its detached terminal: a saved-but-not-
-  // connected instance is started without the tmux auto-attach, a connected
-  // one has tmux detached to the raw shell.
+  // Selecting a connected instance shows its detached terminal: tmux is
+  // detached to the raw shell. One that is not connected is only connected,
+  // and the drawer stays open on its sessions for the user to pick one.
   const handleDrawerSelectServer = (targetProfileId: string) => {
-    setIsDrawerOpen(false);
     const entry = registry.find(targetProfileId);
-    if (entry !== null) {
-      selectServerEntry(entry, false);
+    if (entry === null) {
+      void connectServerFromDrawer(targetProfileId);
       return;
     }
-    const start = async (): Promise<TerminalScreenRegistryEntry | null> => {
-      const options = await loadConnectOptions({ id: targetProfileId });
-      if (options === null) {
-        return null;
-      }
-      try {
-        return await registry.ensureStarted({
-          profileId: targetProfileId,
-          connectOptions: options,
-          shouldAttachTmux: false,
-        });
-      } catch {
-        return null;
-      }
-    };
-    void start().then((startedEntry) => {
-      if (startedEntry !== null) {
-        selectServerEntry(startedEntry, true);
-      }
-    });
+    if (entry.session.status === 'connecting') {
+      return;
+    }
+    selectServerEntry(entry);
   };
 
-  const selectServerEntry = (entry: TerminalScreenRegistryEntry, wasStartedNow: boolean) => {
+  // The terminal keeps showing what it showed until a session is picked. Only
+  // a connection that needs the user (a host key to accept, a failure to
+  // repair) takes over, since the terminal is where both are handled.
+  const connectServerFromDrawer = async (targetProfileId: string): Promise<void> => {
+    supersedeFocusLinksOf({ profileId: targetProfileId });
+    const connectOptions = await loadConnectOptions({ id: targetProfileId });
+    if (connectOptions === null) {
+      const profile = savedProfiles.find((candidate) => {
+        return candidate.id === targetProfileId;
+      });
+      Alert.alert(
+        'Cannot connect',
+        toNoCredentialMessage({ label: profile === undefined ? targetProfileId : toServerDisplayNameOf(profile) }),
+        [{ text: 'OK' }]
+      );
+      return;
+    }
+    const entry = await registry
+      .ensureStarted({ connectOptions, profileId: targetProfileId, shouldAttachTmux: false })
+      .catch(() => {
+        return null;
+      });
+    if (entry === null) {
+      return;
+    }
+    switch (entry.session.status) {
+      case 'connected': {
+        await refreshTmuxListing(targetProfileId);
+        // The terminal may still hold the closed connection of this very
+        // instance; it moves on to the live one.
+        if (terminalTargetRef.current?.profileId === targetProfileId) {
+          setTerminalTarget(entry);
+        }
+        return;
+      }
+      case 'error':
+      case 'host-key-changed':
+      case 'host-key-unknown': {
+        if (isDrawerOpenRef.current) {
+          setIsDrawerOpen(false);
+          setTerminalTarget(entry);
+          supersedeFocusLinks();
+        }
+        return;
+      }
+      default: {
+        return;
+      }
+    }
+  };
+
+  const selectServerEntry = (entry: TerminalScreenRegistryEntry) => {
+    setIsDrawerOpen(false);
     setTerminalTarget(entry);
     setIsSetupNeeded(false);
     supersedeFocusLinks();
     // The instance row is the "machine" view: detach tmux and show the raw shell.
     void (async () => {
-      if (wasStartedNow) {
-        // A fresh connection skipped the tmux auto-attach, so its shell is
-        // already raw (the detach below is a no-op); load the drawer listing.
-        applyTmuxListResult(entry.profileId, await entry.session.listTmuxSessions());
-      }
       const wasDetached = await entry.session.detachTmuxSession();
       if (!wasDetached) {
         return;
@@ -1095,7 +1143,7 @@ export function TerminalScreen({
     }
     void entry.session.killTmuxSession({ sessionName }).then((wasKilled) => {
       if (wasKilled) {
-        refreshTmuxListing(targetProfileId);
+        void refreshTmuxListing(targetProfileId);
       }
     });
   };
@@ -1111,23 +1159,25 @@ export function TerminalScreen({
     }
     void entry.session.renameTmuxSession({ nextSessionName, sessionName }).then((wasRenamed) => {
       if (wasRenamed) {
-        refreshTmuxListing(targetProfileId);
+        void refreshTmuxListing(targetProfileId);
       }
     });
   };
 
-  const handleDrawerCloneSession = (targetProfileId: string, sessionName: string) => {
+  const handleDrawerCloneSession = (
+    targetProfileId: string,
+    sessionName: string,
+    nextSessionName: string,
+    remotePath: string
+  ) => {
     const entry = registry.find(targetProfileId);
     if (entry === null) {
       return;
     }
-    const nextSessionName = tmuxAttachUtil.toCloneSessionName({
-      sessionName,
-      sessionNames: tmuxListings[targetProfileId]?.sessionNames ?? [],
-    });
-    void entry.session.cloneTmuxSession({ nextSessionName, sessionName }).then((wasCloned) => {
+    const startPath = remotePath === '' ? undefined : remotePath;
+    void entry.session.cloneTmuxSession({ nextSessionName, sessionName, startPath }).then((wasCloned) => {
       if (wasCloned) {
-        refreshTmuxListing(targetProfileId);
+        void refreshTmuxListing(targetProfileId);
       }
     });
   };
@@ -1211,6 +1261,10 @@ export function TerminalScreen({
     },
     [registry]
   );
+
+  const readDrawerSessionPath = async (targetProfileId: string, sessionName: string): Promise<string | null> => {
+    return (await registry.find(targetProfileId)?.session.readTmuxSessionPath({ sessionName })) ?? null;
+  };
 
   const handleReconnect = () => {
     if (terminalTarget === null) {
@@ -1741,7 +1795,7 @@ export function TerminalScreen({
             onPress={handleOpenDrawer}
             style={styles.menuButton}
           >
-            <MaterialCommunityIcons color={constant.terminal.fg} name="menu" size={24} />
+            <MaterialCommunityIcons color={colors.foreground} name="menu" size={24} />
           </Pressable>
           <View style={[styles.statusDot, { backgroundColor: statusDotColorOf(sessionState.status) }]} />
           <Text numberOfLines={1} style={styles.hostText}>
@@ -1857,116 +1911,121 @@ export function TerminalScreen({
         onEditServer={handleDrawerEditServer}
         onOpenAbout={handleOpenAbout}
         onOpenSettings={handleOpenSettings}
-        onRefreshServer={refreshTmuxListing}
+        onRefreshServer={handleDrawerRefreshServer}
         onRemoveServer={handleDrawerRemoveServer}
         onRenameSession={handleDrawerRenameSession}
         onSelectServer={handleDrawerSelectServer}
         onSelectSession={handleDrawerSelectSession}
         openBrowseSession={openTmuxBrowseSession}
+        readSessionPath={readDrawerSessionPath}
         servers={drawerServers}
       />
     </View>
   );
 }
 
-const styles = StyleSheet.create({
-  screen: {
-    backgroundColor: constant.terminal.bg,
-    flex: 1,
-  },
-  topBar: {
-    alignItems: 'center',
-    backgroundColor: '#111111',
-    flexDirection: 'row',
-    gap: 8,
-    minHeight: 40,
-    paddingHorizontal: 12,
-  },
-  menuButton: {
-    paddingVertical: 6,
-  },
-  statusDot: {
-    borderRadius: 5,
-    height: 10,
-    width: 10,
-  },
-  hostText: {
-    color: constant.terminal.fg,
-    flex: 1,
-    fontFamily: 'monospace',
-    fontSize: 13,
-  },
-  disconnectButton: {
-    paddingHorizontal: 8,
-    paddingVertical: 6,
-  },
-  disconnectText: {
-    color: constant.terminal.fg,
-    fontSize: 15,
-    fontWeight: '700',
-  },
-  content: {
-    flex: 1,
-  },
-  contentLandscape: {
-    flexDirection: 'row',
-  },
-  terminalArea: {
-    flex: 1,
-  },
-  probe: {
-    left: 0,
-    opacity: 0,
-    position: 'absolute',
-    top: 0,
-  },
-  statusContainer: {
-    alignItems: 'center',
-    flex: 1,
-    justifyContent: 'center',
-    padding: 24,
-  },
-  setupScreen: {
-    alignItems: 'center',
-    flex: 1,
-    justifyContent: 'center',
-    padding: 24,
-  },
-  setupHint: {
-    color: '#9e9e9e',
-    fontSize: 13,
-    marginTop: 8,
-    textAlign: 'center',
-  },
-  statusText: {
-    color: constant.terminal.fg,
-    fontSize: 15,
-    textAlign: 'center',
-  },
-  statusDetail: {
-    color: '#9e9e9e',
-    fontFamily: 'monospace',
-    fontSize: 12,
-    marginTop: 8,
-    textAlign: 'center',
-  },
-  statusActions: {
-    flexDirection: 'row',
-    gap: 12,
-    marginTop: 16,
-  },
-  statusButton: {
-    borderColor: constant.terminal.fg,
-    borderRadius: 8,
-    borderWidth: 1,
-    paddingHorizontal: 16,
-    paddingVertical: 10,
-  },
-  reconnectButton: {
-    borderWidth: 2,
-  },
-  statusButtonText: {
-    color: constant.terminal.fg,
-    fontSize: 14,
-  },
-});
+const createStyles = (colors: TerminalThemeColors) => {
+  return StyleSheet.create({
+    screen: {
+      backgroundColor: colors.background,
+      flex: 1,
+    },
+    topBar: {
+      alignItems: 'center',
+      backgroundColor: colors.barBackground,
+      flexDirection: 'row',
+      gap: 8,
+      minHeight: 40,
+      paddingHorizontal: 12,
+    },
+    menuButton: {
+      paddingVertical: 6,
+    },
+    statusDot: {
+      borderRadius: 5,
+      height: 10,
+      width: 10,
+    },
+    hostText: {
+      color: colors.foreground,
+      flex: 1,
+      fontFamily: 'monospace',
+      fontSize: 13,
+    },
+    disconnectButton: {
+      paddingHorizontal: 8,
+      paddingVertical: 6,
+    },
+    disconnectText: {
+      color: colors.foreground,
+      fontSize: 15,
+      fontWeight: '700',
+    },
+    content: {
+      flex: 1,
+    },
+    contentLandscape: {
+      flexDirection: 'row',
+    },
+    terminalArea: {
+      flex: 1,
+    },
+    probe: {
+      left: 0,
+      opacity: 0,
+      position: 'absolute',
+      top: 0,
+    },
+    statusContainer: {
+      alignItems: 'center',
+      flex: 1,
+      justifyContent: 'center',
+      padding: 24,
+    },
+    setupScreen: {
+      alignItems: 'center',
+      flex: 1,
+      justifyContent: 'center',
+      padding: 24,
+    },
+    setupHint: {
+      color: colors.muted,
+      fontSize: 13,
+      marginTop: 8,
+      textAlign: 'center',
+    },
+    statusText: {
+      color: colors.foreground,
+      fontSize: 15,
+      textAlign: 'center',
+    },
+    statusDetail: {
+      color: colors.muted,
+      fontFamily: 'monospace',
+      fontSize: 12,
+      marginTop: 8,
+      textAlign: 'center',
+    },
+    statusActions: {
+      flexDirection: 'row',
+      gap: 12,
+      marginTop: 16,
+    },
+    statusButton: {
+      borderColor: colors.foreground,
+      borderRadius: 8,
+      borderWidth: 1,
+      paddingHorizontal: 16,
+      paddingVertical: 10,
+    },
+    reconnectButton: {
+      borderWidth: 2,
+    },
+    statusButtonText: {
+      color: colors.foreground,
+      fontSize: 14,
+    },
+  });
+};
+
+const stylesByScheme = terminalThemeUtil.createStylesByScheme(createStyles);

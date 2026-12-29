@@ -2,6 +2,7 @@ import '@/app-boot/boot';
 
 import { Stack, ThemeProvider } from 'expo-router';
 import * as SplashScreen from 'expo-splash-screen';
+import { StatusBar } from 'expo-status-bar';
 import * as SystemUI from 'expo-system-ui';
 import { type JSX, useEffect } from 'react';
 import { KeyboardProvider } from 'react-native-keyboard-controller';
@@ -19,7 +20,7 @@ import { deviceKeyService } from '@/services/connection/device-key';
 SplashScreen.preventAutoHideAsync();
 
 const ThemedAppRoot = (): JSX.Element => {
-  const { md3Theme, navigationTheme } = useThemePreference();
+  const { effectiveScheme, md3Theme, navigationTheme } = useThemePreference();
 
   useEffect(() => {
     void SystemUI.setBackgroundColorAsync(md3Theme.colors.background);
@@ -28,6 +29,7 @@ const ThemedAppRoot = (): JSX.Element => {
   return (
     <PaperProvider theme={md3Theme}>
       <ThemeProvider value={navigationTheme}>
+        <StatusBar style={effectiveScheme === 'dark' ? 'light' : 'dark'} />
         <AnimatedSplashOverlay />
         <BiometricLockGate>
           <Stack>

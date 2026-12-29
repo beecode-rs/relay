@@ -5,8 +5,9 @@ import type { LayoutChangeEvent } from 'react-native';
 import { ActivityIndicator, Alert, Animated, Image, Modal, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
-import { constant } from '@/constants/constant';
 import { FolderBrowserModal } from '@/components/folder-browser-modal';
+import { terminalThemeUtil } from '@/components/theme/terminal-theme';
+import type { TerminalThemeColors } from '@/components/theme/terminal-theme';
 import { appInfo } from '@/constants/app';
 import { drawerMenuPositionUtil } from '@/features/terminal/drawer-menu-position-util';
 import type { DrawerMenuRect, DrawerMenuSize } from '@/features/terminal/drawer-menu-position-util';
@@ -15,29 +16,38 @@ import type { DrawerScrollRect } from '@/features/terminal/drawer-scroll-util';
 import { SessionDotLegend } from '@/features/terminal/session-dot-legend';
 import { SessionStatusDot } from '@/features/terminal/session-status-dot';
 import type { SessionDotState } from '@/features/terminal/session-status-dot-util';
+import { useTerminalTheme } from '@/hooks/use-terminal-theme';
 import type { RemoteBrowseSession } from '@/services/terminal/remote-browse';
 import { tmuxAttachUtil } from '@/services/terminal/tmux-attach';
 
 const DRAWER_WIDTH = 288;
 const BACKDROP_COLOR = 'rgba(0,0,0,0.5)';
 const SLIDE_DURATION_MS = 200;
-const DRAWER_BG = '#111111';
-const ERROR_COLOR = '#ff8a80';
-const MUTED_COLOR = '#9e9e9e';
-const CURRENT_SESSION_COLOR = '#00cd00';
-const CURRENT_SESSION_BG = '#1a241a';
-const CURRENT_SERVER_BG = '#191919';
-const ROW_PRESSED_BG = '#222222';
 const STATUS_CONNECTED = '#4caf50';
 const STATUS_CONNECTING = '#ffc107';
 const STATUS_DISCONNECTED = '#9e9e9e';
 const STATUS_FAILED = '#f44336';
-const MENU_ICON_BLUE = '#81d4fa';
-const MENU_ICON_PURPLE = '#ce93d8';
-const MENU_ICON_GREEN = '#66bb6a';
 const MENU_EDGE_MARGIN = 8;
 
 type MenuTarget = { kind: 'server'; profileId: string } | { kind: 'session'; profileId: string; sessionName: string };
+
+// sourcePath: the folder of the session being cloned, null until it is read.
+type CloneTarget = { profileId: string; sessionName: string; sourcePath: string | null };
+
+// The dialog that names a session and picks its folder, for a new session and
+// for a clone.
+type SessionPrompt = {
+  cancelLabel: string;
+  confirmLabel: string;
+  isNameClearable: boolean;
+  namePlaceholder: string;
+  nameTestID: string;
+  onConfirm(): void;
+  pathPlaceholder: string;
+  pathTestID: string;
+  server: ServersDrawerServer;
+  title: string;
+};
 
 type DrawerListFrame = { contentHeight: number; viewportHeight: number };
 
@@ -137,6 +147,7 @@ export type ServersDrawerProps = {
   servers: ServersDrawerServer[];
   currentProfileId?: string | null;
   openBrowseSession?(profileId: string): Promise<RemoteBrowseSession>;
+  readSessionPath?(profileId: string, sessionName: string): Promise<string | null>;
   onClose(): void;
   onAddServer(): void;
   onOpenSettings(): void;
@@ -145,7 +156,8 @@ export type ServersDrawerProps = {
   onSelectSession(profileId: string, sessionName: string): void;
   onCreateSession(profileId: string, sessionName: string, remotePath: string): void;
   onRenameSession(profileId: string, sessionName: string, nextSessionName: string): void;
-  onCloneSession(profileId: string, sessionName: string): void;
+  // An empty remotePath clones into the folder of the source session.
+  onCloneSession(profileId: string, sessionName: string, nextSessionName: string, remotePath: string): void;
   onDeleteSession(profileId: string, sessionName: string): void;
   onDisconnectServer(profileId: string): void;
   onRefreshServer(profileId: string): void;
@@ -174,9 +186,10 @@ const toSessionNameOf = (trimmedName: string, defaultSessionName: string): strin
   return trimmedName;
 };
 
-const toRenameErrorOf = (params: {
+const toSessionNameErrorOf = (params: {
   nextSessionName: string;
-  renameTargetName: string;
+  // The name a renamed session already has, which it may keep.
+  renameTargetName?: string;
   sessionNames: string[];
 }): string | null => {
   if (params.nextSessionName === '') {
@@ -223,6 +236,7 @@ export function ServersDrawer({
   servers,
   currentProfileId,
   openBrowseSession,
+  readSessionPath,
   onClose,
   onAddServer,
   onOpenSettings,
@@ -238,6 +252,8 @@ export function ServersDrawer({
   onEditServer,
   onRemoveServer,
 }: ServersDrawerProps) {
+  const { colors, scheme } = useTerminalTheme();
+  const styles = stylesByScheme[scheme];
   const [translateX] = useState(() => {
     return new Animated.Value(-DRAWER_WIDTH);
   });
@@ -252,7 +268,9 @@ export function ServersDrawer({
   const rootRef = useRef<View>(null);
   const menuButtonRefs = useRef(new Map<string, View>());
   const [createTargetId, setCreateTargetId] = useState<string | null>(null);
+  const [cloneTarget, setCloneTarget] = useState<CloneTarget | null>(null);
   const [sessionNameInput, setSessionNameInput] = useState('');
+  const [sessionNameError, setSessionNameError] = useState<string | null>(null);
   const [pathInput, setPathInput] = useState('');
   const [renameTarget, setRenameTarget] = useState<{ profileId: string; sessionName: string } | null>(null);
   const [renameInput, setRenameInput] = useState('');
@@ -269,9 +287,14 @@ export function ServersDrawer({
   const isOpenScrollDecidedRef = useRef(false);
   const [layoutRevision, setLayoutRevision] = useState(0);
 
+  const handleCancelSessionPrompt = () => {
+    setCreateTargetId(null);
+    setCloneTarget(null);
+  };
+
   const handleClose = () => {
     setMenuTarget(null);
-    setCreateTargetId(null);
+    handleCancelSessionPrompt();
     setRenameTarget(null);
     onClose();
   };
@@ -466,11 +489,13 @@ export function ServersDrawer({
     setMenuTarget(null);
     setCreateTargetId(profileId);
     setSessionNameInput('');
+    setSessionNameError(null);
     setPathInput('');
   };
 
-  const handleCancelNamePrompt = () => {
-    setCreateTargetId(null);
+  const handleSessionNameInputChange = (value: string) => {
+    setSessionNameInput(value);
+    setSessionNameError(null);
   };
 
   const handleCreateSession = () => {
@@ -548,9 +573,40 @@ export function ServersDrawer({
     );
   };
 
-  const handleCloneSession = (profileId: string, sessionName: string) => {
+  const cloneServer = servers.find((server) => {
+    return server.profileId === cloneTarget?.profileId;
+  }) ?? null;
+
+  const handleOpenClonePrompt = (server: ServersDrawerServer, sessionName: string) => {
+    const target: CloneTarget = { profileId: server.profileId, sessionName, sourcePath: null };
     setMenuTarget(null);
-    onCloneSession(profileId, sessionName);
+    setCloneTarget(target);
+    setSessionNameInput(tmuxAttachUtil.toCloneSessionName({ sessionName, sessionNames: server.sessionNames }));
+    setSessionNameError(null);
+    setPathInput('');
+    void readSessionPath?.(server.profileId, sessionName).then((sourcePath) => {
+      // Only the dialog this read was started for takes its answer.
+      setCloneTarget((previous) => {
+        return previous === target ? { ...target, sourcePath } : previous;
+      });
+    });
+  };
+
+  const handleCloneSession = () => {
+    if (cloneTarget === null || cloneServer === null) {
+      return;
+    }
+    const { sessionNames } = cloneServer;
+    const { profileId, sessionName } = cloneTarget;
+    const defaultSessionName = tmuxAttachUtil.toCloneSessionName({ sessionName, sessionNames });
+    const nextSessionName = toSessionNameOf(sessionNameInput.trim(), defaultSessionName);
+    const nextSessionNameError = toSessionNameErrorOf({ nextSessionName, sessionNames });
+    if (nextSessionNameError !== null) {
+      setSessionNameError(nextSessionNameError);
+      return;
+    }
+    onCloneSession(profileId, sessionName, nextSessionName, pathInput.trim());
+    setCloneTarget(null);
   };
 
   const handleOpenRenamePrompt = (profileId: string, sessionName: string) => {
@@ -577,7 +633,7 @@ export function ServersDrawer({
       return server.profileId === renameTarget.profileId;
     });
     const nextSessionName = renameInput.trim();
-    const nextRenameError = toRenameErrorOf({
+    const nextRenameError = toSessionNameErrorOf({
       nextSessionName,
       renameTargetName: renameTarget.sessionName,
       sessionNames: targetServer?.sessionNames ?? [],
@@ -597,15 +653,57 @@ export function ServersDrawer({
   const handleBrowseSelect = (path: string) => {
     setPathInput(path);
     setIsBrowserVisible(false);
+    // A clone whose name was cleared is named after the chosen folder.
+    if (cloneTarget !== null && sessionNameInput.trim() === '') {
+      handleSessionNameInputChange(tmuxAttachUtil.toFolderSessionName({ path }) ?? '');
+    }
   };
+
+  const toSessionPrompt = (): SessionPrompt | null => {
+    if (createTarget !== null) {
+      return {
+        cancelLabel: 'Cancel new session',
+        confirmLabel: 'Create',
+        isNameClearable: false,
+        namePlaceholder: tmuxAttachUtil.toNextSessionName({ sessionNames: createTarget.sessionNames }),
+        nameTestID: 'tmux-new-session-name-input',
+        onConfirm: handleCreateSession,
+        pathPlaceholder: createTarget.defaultPath,
+        pathTestID: 'tmux-new-session-path-input',
+        server: createTarget,
+        title: 'New session',
+      };
+    }
+    if (cloneTarget !== null && cloneServer !== null) {
+      return {
+        cancelLabel: 'Cancel clone',
+        confirmLabel: 'Clone',
+        isNameClearable: true,
+        namePlaceholder: tmuxAttachUtil.toCloneSessionName({
+          sessionName: cloneTarget.sessionName,
+          sessionNames: cloneServer.sessionNames,
+        }),
+        nameTestID: 'tmux-clone-session-name-input',
+        onConfirm: handleCloneSession,
+        pathPlaceholder: cloneTarget.sourcePath ?? cloneServer.defaultPath,
+        pathTestID: 'tmux-clone-session-path-input',
+        server: cloneServer,
+        title: `Clone ${cloneTarget.sessionName}`,
+      };
+    }
+
+    return null;
+  };
+
+  const sessionPrompt = toSessionPrompt();
 
   const toBrowseInitialPath = () => {
     const enteredPath = pathInput.trim();
     if (enteredPath !== '') {
       return enteredPath;
     }
-    if (createTarget !== null && createTarget.defaultPath !== '') {
-      return createTarget.defaultPath;
+    if (sessionPrompt !== null && sessionPrompt.pathPlaceholder !== '') {
+      return sessionPrompt.pathPlaceholder;
     }
 
     return '/';
@@ -630,7 +728,7 @@ export function ServersDrawer({
         }}
         testID={params.testID}
       >
-        <MaterialCommunityIcons color={params.color ?? constant.terminal.fg} name={params.iconName} size={18} />
+        <MaterialCommunityIcons color={params.color ?? colors.foreground} name={params.iconName} size={18} />
         <Text style={[styles.menuItemText, params.isDanger === true ? styles.menuItemTextDanger : null]}>
           {params.title}
         </Text>
@@ -657,7 +755,7 @@ export function ServersDrawer({
           {isConnected
             ? renderMenuItem({
                 accessibilityLabel: `New session on ${server.displayName}`,
-                color: MENU_ICON_GREEN,
+                color: colors.menuIconGreen,
                 iconName: 'plus',
                 onPress: () => {
                   handleOpenNamePrompt(server.profileId);
@@ -669,7 +767,7 @@ export function ServersDrawer({
           {isConnected
             ? renderMenuItem({
                 accessibilityLabel: `Refresh sessions on ${server.displayName}`,
-                color: MENU_ICON_PURPLE,
+                color: colors.menuIconPurple,
                 iconName: 'refresh',
                 onPress: () => {
                   handleRefreshServer(server.profileId);
@@ -680,7 +778,7 @@ export function ServersDrawer({
             : null}
           {renderMenuItem({
             accessibilityLabel: `Edit instance ${server.displayName}`,
-            color: MENU_ICON_BLUE,
+            color: colors.menuIconBlue,
             iconName: 'pencil-outline',
             onPress: () => {
               handleEditServer(server.profileId);
@@ -691,7 +789,7 @@ export function ServersDrawer({
           {isDisconnectable
             ? renderMenuItem({
                 accessibilityLabel: `Disconnect from ${server.displayName}`,
-                color: ERROR_COLOR,
+                color: colors.error,
                 iconName: 'link-off',
                 isDanger: true,
                 onPress: () => {
@@ -703,7 +801,7 @@ export function ServersDrawer({
             : null}
           {renderMenuItem({
             accessibilityLabel: `Remove instance ${server.displayName}`,
-            color: ERROR_COLOR,
+            color: colors.error,
             iconName: 'trash-can-outline',
             isDanger: true,
             onPress: () => {
@@ -717,7 +815,9 @@ export function ServersDrawer({
     );
   };
 
-  const renderSessionMenu = (profileId: string, sessionName: string) => {
+  const renderSessionMenu = (server: ServersDrawerServer, sessionName: string) => {
+    const { profileId } = server;
+
     return (
       <View style={styles.menuOverlay} testID="servers-drawer-session-menu">
         <Pressable
@@ -730,7 +830,7 @@ export function ServersDrawer({
         <View onLayout={handleMenuCardLayout} style={[styles.menuCard, toMenuCardStyle()]}>
           {renderMenuItem({
             accessibilityLabel: `Rename session ${sessionName}`,
-            color: MENU_ICON_BLUE,
+            color: colors.menuIconBlue,
             iconName: 'pencil-outline',
             onPress: () => {
               handleOpenRenamePrompt(profileId, sessionName);
@@ -740,17 +840,17 @@ export function ServersDrawer({
           })}
           {renderMenuItem({
             accessibilityLabel: `Clone session ${sessionName}`,
-            color: MENU_ICON_PURPLE,
+            color: colors.menuIconPurple,
             iconName: 'content-copy',
             onPress: () => {
-              handleCloneSession(profileId, sessionName);
+              handleOpenClonePrompt(server, sessionName);
             },
             testID: `servers-drawer-clone-${profileId}-${sessionName}`,
             title: 'Clone',
           })}
           {renderMenuItem({
             accessibilityLabel: `Kill session ${sessionName}`,
-            color: ERROR_COLOR,
+            color: colors.error,
             iconName: 'trash-can-outline',
             isDanger: true,
             onPress: () => {
@@ -786,7 +886,86 @@ export function ServersDrawer({
       return null;
     }
 
-    return renderSessionMenu(menuTarget.profileId, menuTarget.sessionName);
+    return renderSessionMenu(server, menuTarget.sessionName);
+  };
+
+  const renderSessionPrompt = (prompt: SessionPrompt) => {
+    return (
+      <View style={styles.promptOverlay}>
+        <Pressable
+          accessibilityLabel={prompt.cancelLabel}
+          onPress={handleCancelSessionPrompt}
+          style={styles.promptBackdropPressable}
+        />
+        <View style={styles.promptCard}>
+          <Text style={styles.promptServerName}>{prompt.server.displayName}</Text>
+          <Text numberOfLines={1} style={styles.promptTitle}>
+            {prompt.title}
+          </Text>
+          <View style={styles.promptNameRow}>
+            <TextInput
+              autoCapitalize="none"
+              autoCorrect={false}
+              autoFocus
+              onChangeText={handleSessionNameInputChange}
+              onSubmitEditing={prompt.onConfirm}
+              placeholder={prompt.namePlaceholder}
+              placeholderTextColor={colors.muted}
+              style={[styles.promptInput, styles.promptRowInput]}
+              testID={prompt.nameTestID}
+              value={sessionNameInput}
+            />
+            {prompt.isNameClearable && sessionNameInput !== '' ? (
+              <Pressable
+                accessibilityLabel="Clear session name"
+                accessibilityRole="button"
+                hitSlop={8}
+                onPress={() => {
+                  handleSessionNameInputChange('');
+                }}
+                style={styles.promptIconButton}
+              >
+                <MaterialCommunityIcons color={colors.foreground} name="close" size={22} />
+              </Pressable>
+            ) : null}
+          </View>
+          {sessionNameError !== null ? <Text style={styles.promptErrorText}>{sessionNameError}</Text> : null}
+          <Text style={styles.promptPathLabel}>Path</Text>
+          <View style={styles.promptPathRow}>
+            <TextInput
+              autoCapitalize="none"
+              autoCorrect={false}
+              onChangeText={setPathInput}
+              placeholder={prompt.pathPlaceholder === '' ? '/' : prompt.pathPlaceholder}
+              placeholderTextColor={colors.muted}
+              style={[styles.promptInput, styles.promptRowInput]}
+              testID={prompt.pathTestID}
+              value={pathInput}
+            />
+            {openBrowseSession !== undefined ? (
+              <Pressable
+                accessibilityLabel="Browse remote folders"
+                accessibilityRole="button"
+                onPress={() => {
+                  setIsBrowserVisible(true);
+                }}
+                style={styles.promptIconButton}
+              >
+                <MaterialCommunityIcons color={colors.foreground} name="folder-outline" size={22} />
+              </Pressable>
+            ) : null}
+          </View>
+          <View style={styles.promptActions}>
+            <Pressable accessibilityRole="button" onPress={handleCancelSessionPrompt} style={styles.promptButton}>
+              <Text style={styles.promptButtonTextMuted}>Cancel</Text>
+            </Pressable>
+            <Pressable accessibilityRole="button" onPress={prompt.onConfirm} style={styles.promptButton}>
+              <Text style={styles.promptButtonText}>{prompt.confirmLabel}</Text>
+            </Pressable>
+          </View>
+        </View>
+      </View>
+    );
   };
 
   const renderSessionRow = (server: ServersDrawerServer, sessionName: string) => {
@@ -827,7 +1006,7 @@ export function ServersDrawer({
           style={styles.sessionActionButton}
           testID={`servers-drawer-session-menu-${server.profileId}-${sessionName}`}
         >
-          <MaterialCommunityIcons color={MUTED_COLOR} name="dots-vertical" size={18} />
+          <MaterialCommunityIcons color={colors.muted} name="dots-vertical" size={18} />
         </Pressable>
       </Pressable>
     );
@@ -839,6 +1018,9 @@ export function ServersDrawer({
     // still has the header height to open on.
     if (server.status === 'disconnected') {
       return null;
+    }
+    if (server.status === 'connecting') {
+      return <Text style={styles.hintText}>Connecting…</Text>;
     }
     // A reload keeps the already-loaded sessions on screen until the fresh
     // list lands; the instance row spinner signals the refresh in flight.
@@ -882,7 +1064,7 @@ export function ServersDrawer({
               testID={`servers-drawer-chevron-${server.profileId}`}
             >
               <MaterialCommunityIcons
-                color={MUTED_COLOR}
+                color={colors.muted}
                 name={isCollapsed ? 'chevron-right' : 'chevron-down'}
                 size={20}
               />
@@ -911,7 +1093,7 @@ export function ServersDrawer({
           {server.isLoading ? (
             <ActivityIndicator
               accessibilityLabel={`Refreshing sessions for ${server.displayName}`}
-              color={MUTED_COLOR}
+              color={colors.muted}
               size="small"
               style={styles.serverLoadingIndicator}
               testID={`servers-drawer-loading-${server.profileId}`}
@@ -927,7 +1109,7 @@ export function ServersDrawer({
             style={styles.serverActionButton}
             testID={`servers-drawer-menu-${server.profileId}`}
           >
-            <MaterialCommunityIcons color={MUTED_COLOR} name="dots-vertical" size={20} />
+            <MaterialCommunityIcons color={colors.muted} name="dots-vertical" size={20} />
           </Pressable>
         </View>
         {isCollapsed ? null : (
@@ -970,10 +1152,10 @@ export function ServersDrawer({
             </View>
             <View style={styles.drawerHeaderActions}>
               <Pressable accessibilityLabel="Add instance" accessibilityRole="button" onPress={onAddServer}>
-                <MaterialCommunityIcons color={constant.terminal.fg} name="plus" size={22} />
+                <MaterialCommunityIcons color={colors.foreground} name="plus" size={22} />
               </Pressable>
               <Pressable accessibilityLabel="Close instances drawer" accessibilityRole="button" onPress={handleClose}>
-                <MaterialCommunityIcons color={constant.terminal.fg} name="chevron-left" size={22} />
+                <MaterialCommunityIcons color={colors.foreground} name="chevron-left" size={22} />
               </Pressable>
             </View>
           </View>
@@ -1000,7 +1182,7 @@ export function ServersDrawer({
               }}
               testID="tmux-settings-row"
             >
-              <MaterialCommunityIcons color={MUTED_COLOR} name="cog-outline" size={18} />
+              <MaterialCommunityIcons color={colors.muted} name="cog-outline" size={18} />
               <Text numberOfLines={1} style={styles.footerButtonText}>
                 Settings
               </Text>
@@ -1014,7 +1196,7 @@ export function ServersDrawer({
               }}
               testID="tmux-about-row"
             >
-              <MaterialCommunityIcons color={MUTED_COLOR} name="information-outline" size={18} />
+              <MaterialCommunityIcons color={colors.muted} name="information-outline" size={18} />
               <Text numberOfLines={1} style={styles.footerButtonText}>
                 About
               </Text>
@@ -1023,64 +1205,7 @@ export function ServersDrawer({
         </Animated.View>
         <Pressable accessibilityLabel="Close instances drawer" onPress={handleClose} style={styles.backdropPressable} />
         {renderMenu()}
-        {createTarget !== null ? (
-          <View style={styles.promptOverlay}>
-            <Pressable
-              accessibilityLabel="Cancel new session"
-              onPress={handleCancelNamePrompt}
-              style={styles.promptBackdropPressable}
-            />
-            <View style={styles.promptCard}>
-              <Text style={styles.promptServerName}>{createTarget.displayName}</Text>
-              <Text style={styles.promptTitle}>New session</Text>
-              <TextInput
-                autoCapitalize="none"
-                autoCorrect={false}
-                autoFocus
-                onChangeText={setSessionNameInput}
-                onSubmitEditing={handleCreateSession}
-                placeholder={tmuxAttachUtil.toNextSessionName({ sessionNames: createTarget.sessionNames })}
-                placeholderTextColor={MUTED_COLOR}
-                style={styles.promptInput}
-                testID="tmux-new-session-name-input"
-                value={sessionNameInput}
-              />
-              <Text style={styles.promptPathLabel}>Path</Text>
-              <View style={styles.promptPathRow}>
-                <TextInput
-                  autoCapitalize="none"
-                  autoCorrect={false}
-                  onChangeText={setPathInput}
-                  placeholder={createTarget.defaultPath === '' ? '/' : createTarget.defaultPath}
-                  placeholderTextColor={MUTED_COLOR}
-                  style={[styles.promptInput, styles.promptPathInput]}
-                  testID="tmux-new-session-path-input"
-                  value={pathInput}
-                />
-                {openBrowseSession !== undefined ? (
-                  <Pressable
-                    accessibilityLabel="Browse remote folders"
-                    accessibilityRole="button"
-                    onPress={() => {
-                      setIsBrowserVisible(true);
-                    }}
-                    style={styles.promptBrowseButton}
-                  >
-                    <MaterialCommunityIcons color={constant.terminal.fg} name="folder-outline" size={22} />
-                  </Pressable>
-                ) : null}
-              </View>
-              <View style={styles.promptActions}>
-                <Pressable accessibilityRole="button" onPress={handleCancelNamePrompt} style={styles.promptButton}>
-                  <Text style={styles.promptButtonTextMuted}>Cancel</Text>
-                </Pressable>
-                <Pressable accessibilityRole="button" onPress={handleCreateSession} style={styles.promptButton}>
-                  <Text style={styles.promptButtonText}>Create</Text>
-                </Pressable>
-              </View>
-            </View>
-          </View>
-        ) : null}
+        {sessionPrompt !== null ? renderSessionPrompt(sessionPrompt) : null}
         {renameTarget !== null ? (
           <View style={styles.promptOverlay}>
             <Pressable
@@ -1096,7 +1221,7 @@ export function ServersDrawer({
                 autoFocus
                 onChangeText={handleRenameInputChange}
                 onSubmitEditing={handleRenameSession}
-                placeholderTextColor={MUTED_COLOR}
+                placeholderTextColor={colors.muted}
                 style={styles.promptInput}
                 testID="tmux-rename-session-input"
                 value={renameInput}
@@ -1113,12 +1238,12 @@ export function ServersDrawer({
             </View>
           </View>
         ) : null}
-        {openBrowseSession !== undefined && createTarget !== null ? (
+        {openBrowseSession !== undefined && sessionPrompt !== null ? (
           <FolderBrowserModal
             initialPath={toBrowseInitialPath()}
             isVisible={isBrowserVisible}
             openSession={() => {
-              return openBrowseSession(createTarget.profileId);
+              return openBrowseSession(sessionPrompt.server.profileId);
             }}
             onCancel={handleBrowseCancel}
             onSelect={handleBrowseSelect}
@@ -1129,292 +1254,302 @@ export function ServersDrawer({
   );
 }
 
-const styles = StyleSheet.create({
-  backdrop: {
-    backgroundColor: BACKDROP_COLOR,
-    flex: 1,
-    flexDirection: 'row',
-  },
-  backdropPressable: {
-    flex: 1,
-  },
-  chevronButton: {
-    alignItems: 'center',
-    height: 32,
-    justifyContent: 'center',
-    width: 26,
-  },
-  drawer: {
-    backgroundColor: DRAWER_BG,
-    borderTopRightRadius: 8,
-    borderBottomRightRadius: 8,
-    maxWidth: '85%',
-    width: DRAWER_WIDTH,
-  },
-  drawerFooter: {
-    borderTopColor: '#222222',
-    borderTopWidth: 1,
-    flexDirection: 'row',
-  },
-  drawerHeader: {
-    alignItems: 'center',
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    paddingHorizontal: 16,
-    paddingVertical: 12,
-  },
-  drawerHeaderActions: {
-    flexDirection: 'row',
-    gap: 20,
-  },
-  errorText: {
-    color: ERROR_COLOR,
-    fontFamily: 'monospace',
-    fontSize: 13,
-    padding: 16,
-  },
-  drawerTitle: {
-    color: constant.terminal.fg,
-    flex: 1,
-    fontSize: 15,
-    fontWeight: '700',
-  },
-  drawerTitleIcon: {
-    borderRadius: 6,
-    height: 24,
-    width: 24,
-  },
-  drawerTitleRow: {
-    alignItems: 'center',
-    flex: 1,
-    flexDirection: 'row',
-    gap: 10,
-  },
-  footerButton: {
-    alignItems: 'center',
-    flex: 1,
-    flexDirection: 'row',
-    justifyContent: 'center',
-    paddingHorizontal: 8,
-    paddingVertical: 8,
-  },
-  footerButtonText: {
-    color: constant.terminal.fg,
-    fontFamily: 'monospace',
-    fontSize: 13,
-    marginLeft: 8,
-  },
-  hintText: {
-    color: MUTED_COLOR,
-    fontFamily: 'monospace',
-    fontSize: 13,
-    padding: 16,
-  },
-  menuBackdropPressable: {
-    ...StyleSheet.absoluteFill,
-  },
-  menuCard: {
-    backgroundColor: '#1c1c1c',
-    borderRadius: 8,
-    elevation: 8,
-    maxWidth: 220,
-    minWidth: 180,
-  },
-  menuCardAnchored: {
-    position: 'absolute',
-  },
-  menuCardFallback: {
-    marginHorizontal: 16,
-    marginTop: 160,
-  },
-  menuCardMeasuring: {
-    left: 0,
-    opacity: 0,
-    top: 0,
-  },
-  menuItem: {
-    alignItems: 'center',
-    flexDirection: 'row',
-    gap: 10,
-    paddingHorizontal: 14,
-    paddingVertical: 12,
-  },
-  menuItemPressed: {
-    backgroundColor: ROW_PRESSED_BG,
-  },
-  menuItemText: {
-    color: constant.terminal.fg,
-    fontSize: 14,
-  },
-  menuItemTextDanger: {
-    color: ERROR_COLOR,
-  },
-  menuOverlay: {
-    ...StyleSheet.absoluteFill,
-  },
-  promptErrorText: {
-    color: ERROR_COLOR,
-    fontFamily: 'monospace',
-    fontSize: 12,
-    marginTop: 8,
-  },
-  promptActions: {
-    flexDirection: 'row',
-    gap: 8,
-    justifyContent: 'flex-end',
-    marginTop: 16,
-  },
-  promptBackdropPressable: {
-    ...StyleSheet.absoluteFill,
-  },
-  promptButton: {
-    paddingHorizontal: 12,
-    paddingVertical: 8,
-  },
-  promptButtonText: {
-    color: constant.terminal.fg,
-    fontSize: 14,
-    fontWeight: '700',
-  },
-  promptButtonTextMuted: {
-    color: MUTED_COLOR,
-    fontSize: 14,
-  },
-  promptBrowseButton: {
-    paddingVertical: 6,
-  },
-  promptCard: {
-    backgroundColor: '#1c1c1c',
-    borderRadius: 8,
-    maxWidth: 320,
-    padding: 16,
-    width: '85%',
-  },
-  promptInput: {
-    backgroundColor: '#000000',
-    borderRadius: 6,
-    color: constant.terminal.fg,
-    fontFamily: 'monospace',
-    fontSize: 14,
-    marginTop: 12,
-    paddingHorizontal: 12,
-    paddingVertical: 10,
-  },
-  promptPathInput: {
-    flex: 1,
-    marginTop: 0,
-  },
-  promptPathLabel: {
-    color: MUTED_COLOR,
-    fontSize: 12,
-    marginTop: 12,
-  },
-  promptPathRow: {
-    alignItems: 'center',
-    flexDirection: 'row',
-    gap: 8,
-    marginTop: 6,
-  },
-  promptOverlay: {
-    ...StyleSheet.absoluteFill,
-    alignItems: 'center',
-    backgroundColor: BACKDROP_COLOR,
-    justifyContent: 'center',
-  },
-  promptServerName: {
-    color: MUTED_COLOR,
-    fontFamily: 'monospace',
-    fontSize: 12,
-  },
-  promptTitle: {
-    color: constant.terminal.fg,
-    fontSize: 15,
-    fontWeight: '700',
-    marginTop: 2,
-  },
-  serverActionButton: {
-    alignItems: 'center',
-    height: 32,
-    justifyContent: 'center',
-    width: 32,
-  },
-  serverBody: {
-    paddingBottom: 4,
-  },
-  serverGroup: {
-    borderTopColor: '#222222',
-    borderTopWidth: 1,
-  },
-  serverGroupCurrent: {
-    backgroundColor: CURRENT_SERVER_BG,
-  },
-  serverHeader: {
-    alignItems: 'center',
-    flexDirection: 'row',
-    paddingLeft: 8,
-    paddingRight: 6,
-    paddingVertical: 4,
-  },
-  serverList: {
-    flex: 1,
-  },
-  serverName: {
-    color: constant.terminal.fg,
-    flex: 1,
-    fontFamily: 'monospace',
-    fontSize: 13,
-  },
-  serverNameButton: {
-    alignItems: 'center',
-    flex: 1,
-    flexDirection: 'row',
-    gap: 8,
-    paddingHorizontal: 4,
-    paddingVertical: 8,
-  },
-  serverNameCurrent: {
-    fontWeight: '700',
-  },
-  serverNamePressed: {
-    opacity: 0.7,
-  },
-  serverLoadingIndicator: {
-    marginHorizontal: 2,
-  },
-  sessionActionButton: {
-    alignItems: 'center',
-    height: 32,
-    justifyContent: 'center',
-    width: 32,
-  },
-  sessionName: {
-    color: constant.terminal.fg,
-    flex: 1,
-    fontFamily: 'monospace',
-    fontSize: 13,
-    marginLeft: 8,
-  },
-  sessionNameCurrent: {
-    fontWeight: '700',
-  },
-  sessionRow: {
-    alignItems: 'center',
-    borderLeftColor: 'transparent',
-    borderLeftWidth: 2,
-    flexDirection: 'row',
-    paddingHorizontal: 14,
-    paddingVertical: 8,
-  },
-  sessionRowCurrent: {
-    backgroundColor: CURRENT_SESSION_BG,
-    borderLeftColor: CURRENT_SESSION_COLOR,
-  },
-  sessionRowPressed: {
-    backgroundColor: ROW_PRESSED_BG,
-  },
-  statusDot: {
-    borderRadius: 4,
-    height: 8,
-    width: 8,
-  },
-});
+const createStyles = (colors: TerminalThemeColors) => {
+  return StyleSheet.create({
+    backdrop: {
+      backgroundColor: BACKDROP_COLOR,
+      flex: 1,
+      flexDirection: 'row',
+    },
+    backdropPressable: {
+      flex: 1,
+    },
+    chevronButton: {
+      alignItems: 'center',
+      height: 32,
+      justifyContent: 'center',
+      width: 26,
+    },
+    drawer: {
+      backgroundColor: colors.barBackground,
+      borderTopRightRadius: 8,
+      borderBottomRightRadius: 8,
+      maxWidth: '85%',
+      width: DRAWER_WIDTH,
+    },
+    drawerFooter: {
+      borderTopColor: colors.border,
+      borderTopWidth: 1,
+      flexDirection: 'row',
+    },
+    drawerHeader: {
+      alignItems: 'center',
+      flexDirection: 'row',
+      justifyContent: 'space-between',
+      paddingHorizontal: 16,
+      paddingVertical: 12,
+    },
+    drawerHeaderActions: {
+      flexDirection: 'row',
+      gap: 20,
+    },
+    errorText: {
+      color: colors.error,
+      fontFamily: 'monospace',
+      fontSize: 13,
+      padding: 16,
+    },
+    drawerTitle: {
+      color: colors.foreground,
+      flex: 1,
+      fontSize: 15,
+      fontWeight: '700',
+    },
+    drawerTitleIcon: {
+      borderRadius: 6,
+      height: 24,
+      width: 24,
+    },
+    drawerTitleRow: {
+      alignItems: 'center',
+      flex: 1,
+      flexDirection: 'row',
+      gap: 10,
+    },
+    footerButton: {
+      alignItems: 'center',
+      flex: 1,
+      flexDirection: 'row',
+      justifyContent: 'center',
+      paddingHorizontal: 8,
+      paddingVertical: 8,
+    },
+    footerButtonText: {
+      color: colors.foreground,
+      fontFamily: 'monospace',
+      fontSize: 13,
+      marginLeft: 8,
+    },
+    hintText: {
+      color: colors.muted,
+      fontFamily: 'monospace',
+      fontSize: 13,
+      padding: 16,
+    },
+    menuBackdropPressable: {
+      ...StyleSheet.absoluteFill,
+    },
+    menuCard: {
+      backgroundColor: colors.cardBackground,
+      borderRadius: 8,
+      elevation: 8,
+      maxWidth: 220,
+      minWidth: 180,
+    },
+    menuCardAnchored: {
+      position: 'absolute',
+    },
+    menuCardFallback: {
+      marginHorizontal: 16,
+      marginTop: 160,
+    },
+    menuCardMeasuring: {
+      left: 0,
+      opacity: 0,
+      top: 0,
+    },
+    menuItem: {
+      alignItems: 'center',
+      flexDirection: 'row',
+      gap: 10,
+      paddingHorizontal: 14,
+      paddingVertical: 12,
+    },
+    menuItemPressed: {
+      backgroundColor: colors.pressedBackground,
+    },
+    menuItemText: {
+      color: colors.foreground,
+      fontSize: 14,
+    },
+    menuItemTextDanger: {
+      color: colors.error,
+    },
+    menuOverlay: {
+      ...StyleSheet.absoluteFill,
+    },
+    promptErrorText: {
+      color: colors.error,
+      fontFamily: 'monospace',
+      fontSize: 12,
+      marginTop: 8,
+    },
+    promptActions: {
+      flexDirection: 'row',
+      gap: 8,
+      justifyContent: 'flex-end',
+      marginTop: 16,
+    },
+    promptBackdropPressable: {
+      ...StyleSheet.absoluteFill,
+    },
+    promptButton: {
+      paddingHorizontal: 12,
+      paddingVertical: 8,
+    },
+    promptButtonText: {
+      color: colors.foreground,
+      fontSize: 14,
+      fontWeight: '700',
+    },
+    promptButtonTextMuted: {
+      color: colors.muted,
+      fontSize: 14,
+    },
+    promptIconButton: {
+      paddingVertical: 6,
+    },
+    promptCard: {
+      backgroundColor: colors.cardBackground,
+      borderRadius: 8,
+      maxWidth: 320,
+      padding: 16,
+      width: '85%',
+    },
+    promptInput: {
+      backgroundColor: colors.inputBackground,
+      borderRadius: 6,
+      color: colors.foreground,
+      fontFamily: 'monospace',
+      fontSize: 14,
+      marginTop: 12,
+      paddingHorizontal: 12,
+      paddingVertical: 10,
+    },
+    promptNameRow: {
+      alignItems: 'center',
+      flexDirection: 'row',
+      gap: 8,
+      marginTop: 12,
+    },
+    promptRowInput: {
+      flex: 1,
+      marginTop: 0,
+    },
+    promptPathLabel: {
+      color: colors.muted,
+      fontSize: 12,
+      marginTop: 12,
+    },
+    promptPathRow: {
+      alignItems: 'center',
+      flexDirection: 'row',
+      gap: 8,
+      marginTop: 6,
+    },
+    promptOverlay: {
+      ...StyleSheet.absoluteFill,
+      alignItems: 'center',
+      backgroundColor: BACKDROP_COLOR,
+      justifyContent: 'center',
+    },
+    promptServerName: {
+      color: colors.muted,
+      fontFamily: 'monospace',
+      fontSize: 12,
+    },
+    promptTitle: {
+      color: colors.foreground,
+      fontSize: 15,
+      fontWeight: '700',
+      marginTop: 2,
+    },
+    serverActionButton: {
+      alignItems: 'center',
+      height: 32,
+      justifyContent: 'center',
+      width: 32,
+    },
+    serverBody: {
+      paddingBottom: 4,
+    },
+    serverGroup: {
+      borderTopColor: colors.border,
+      borderTopWidth: 1,
+    },
+    serverGroupCurrent: {
+      backgroundColor: colors.currentServerBackground,
+    },
+    serverHeader: {
+      alignItems: 'center',
+      flexDirection: 'row',
+      paddingLeft: 8,
+      paddingRight: 6,
+      paddingVertical: 4,
+    },
+    serverList: {
+      flex: 1,
+    },
+    serverName: {
+      color: colors.foreground,
+      flex: 1,
+      fontFamily: 'monospace',
+      fontSize: 13,
+    },
+    serverNameButton: {
+      alignItems: 'center',
+      flex: 1,
+      flexDirection: 'row',
+      gap: 8,
+      paddingHorizontal: 4,
+      paddingVertical: 8,
+    },
+    serverNameCurrent: {
+      fontWeight: '700',
+    },
+    serverNamePressed: {
+      opacity: 0.7,
+    },
+    serverLoadingIndicator: {
+      marginHorizontal: 2,
+    },
+    sessionActionButton: {
+      alignItems: 'center',
+      height: 32,
+      justifyContent: 'center',
+      width: 32,
+    },
+    sessionName: {
+      color: colors.foreground,
+      flex: 1,
+      fontFamily: 'monospace',
+      fontSize: 13,
+      marginLeft: 8,
+    },
+    sessionNameCurrent: {
+      fontWeight: '700',
+    },
+    sessionRow: {
+      alignItems: 'center',
+      borderLeftColor: 'transparent',
+      borderLeftWidth: 2,
+      flexDirection: 'row',
+      paddingHorizontal: 14,
+      paddingVertical: 8,
+    },
+    sessionRowCurrent: {
+      backgroundColor: colors.currentSessionBackground,
+      borderLeftColor: colors.currentSessionBorder,
+    },
+    sessionRowPressed: {
+      backgroundColor: colors.pressedBackground,
+    },
+    statusDot: {
+      borderRadius: 4,
+      height: 8,
+      width: 8,
+    },
+  });
+};
+
+const stylesByScheme = terminalThemeUtil.createStylesByScheme(createStyles);

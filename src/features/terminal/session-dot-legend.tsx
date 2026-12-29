@@ -3,14 +3,13 @@ import { useState } from 'react';
 import type { ReactNode } from 'react';
 import { Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 
-import { constant } from '@/constants/constant';
+import { terminalThemeUtil } from '@/components/theme/terminal-theme';
+import type { TerminalThemeColors } from '@/components/theme/terminal-theme';
 import { sessionDotLegendUtil } from '@/features/terminal/session-dot-legend-util';
 import type { SessionDotLegendGroup } from '@/features/terminal/session-dot-legend-util';
 import { SessionStatusDot } from '@/features/terminal/session-status-dot';
+import { useTerminalTheme } from '@/hooks/use-terminal-theme';
 
-const MUTED_COLOR = '#9e9e9e';
-const TITLE_COLOR = '#757575';
-const ROW_PRESSED_BG = '#222222';
 // A ScrollView needs a bounded height. The legend is about 340 tall, so this
 // only bites on a short screen, where the legend scrolls instead of taking
 // the whole drawer.
@@ -19,6 +18,8 @@ const LEGEND_MAX_HEIGHT = 360;
 // One collapsed line under the session list. A tap expands the legend above
 // it and the list gives up the room; a second tap hides it again.
 export function SessionDotLegend() {
+  const { colors, scheme } = useTerminalTheme();
+  const styles = stylesByScheme[scheme];
   const [isExpanded, setIsExpanded] = useState(false);
   const groups = sessionDotLegendUtil.toGroups();
 
@@ -64,7 +65,7 @@ export function SessionDotLegend() {
         testID="tmux-dot-legend-toggle"
       >
         <MaterialCommunityIcons
-          color={MUTED_COLOR}
+          color={colors.muted}
           name={isExpanded ? 'chevron-down' : 'chevron-right'}
           size={20}
         />
@@ -74,51 +75,55 @@ export function SessionDotLegend() {
   );
 }
 
-const styles = StyleSheet.create({
-  body: {
-    paddingHorizontal: 14,
-    paddingBottom: 6,
-  },
-  bodyScroll: {
-    maxHeight: LEGEND_MAX_HEIGHT,
-  },
-  groupTitle: {
-    color: TITLE_COLOR,
-    fontSize: 11,
-    fontWeight: '700',
-    letterSpacing: 0.5,
-    paddingBottom: 2,
-    paddingTop: 10,
-  },
-  item: {
-    alignItems: 'center',
-    flexDirection: 'row',
-    gap: 10,
-    minHeight: 28,
-  },
-  itemLabel: {
-    color: constant.terminal.fg,
-    flex: 1,
-    fontFamily: 'monospace',
-    fontSize: 12,
-  },
-  root: {
-    borderTopColor: '#222222',
-    borderTopWidth: 1,
-  },
-  toggle: {
-    alignItems: 'center',
-    flexDirection: 'row',
-    gap: 6,
-    paddingHorizontal: 8,
-    paddingVertical: 10,
-  },
-  togglePressed: {
-    backgroundColor: ROW_PRESSED_BG,
-  },
-  toggleText: {
-    color: MUTED_COLOR,
-    fontFamily: 'monospace',
-    fontSize: 13,
-  },
-});
+const createStyles = (colors: TerminalThemeColors) => {
+  return StyleSheet.create({
+    body: {
+      paddingHorizontal: 14,
+      paddingBottom: 6,
+    },
+    bodyScroll: {
+      maxHeight: LEGEND_MAX_HEIGHT,
+    },
+    groupTitle: {
+      color: colors.subtle,
+      fontSize: 11,
+      fontWeight: '700',
+      letterSpacing: 0.5,
+      paddingBottom: 2,
+      paddingTop: 10,
+    },
+    item: {
+      alignItems: 'center',
+      flexDirection: 'row',
+      gap: 10,
+      minHeight: 28,
+    },
+    itemLabel: {
+      color: colors.foreground,
+      flex: 1,
+      fontFamily: 'monospace',
+      fontSize: 12,
+    },
+    root: {
+      borderTopColor: colors.border,
+      borderTopWidth: 1,
+    },
+    toggle: {
+      alignItems: 'center',
+      flexDirection: 'row',
+      gap: 6,
+      paddingHorizontal: 8,
+      paddingVertical: 10,
+    },
+    togglePressed: {
+      backgroundColor: colors.pressedBackground,
+    },
+    toggleText: {
+      color: colors.muted,
+      fontFamily: 'monospace',
+      fontSize: 13,
+    },
+  });
+};
+
+const stylesByScheme = terminalThemeUtil.createStylesByScheme(createStyles);

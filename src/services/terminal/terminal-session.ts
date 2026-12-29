@@ -103,6 +103,7 @@ export class TerminalSession {
   private shouldAttachTmux = true;
   private tmuxAttached = false;
   private tmuxAttachTypedAtMs = 0;
+  private tmuxAttachTypedSessionName: string | null = null;
   // The terminal of this connection's interactive shell, which names its tmux
   // client among all clients. Null until the server's process table named it,
   // and for good on a server whose ps cannot; client scripts then take the
@@ -296,6 +297,7 @@ export class TerminalSession {
     this.cursorTracker.reset();
     this.tmuxAttached = false;
     this.tmuxAttachTypedAtMs = 0;
+    this.tmuxAttachTypedSessionName = null;
     this.ownTty = null;
     this.pendingTmuxScrollRows = 0;
     this.connectionEpoch += 1;
@@ -603,9 +605,33 @@ export class TerminalSession {
     }
   }
 
-  // A clone is a new session started in the source session's working directory;
-  // when the directory cannot be read the clone starts in the default location.
-  async cloneTmuxSession(params: { nextSessionName: string; sessionName: string }): Promise<boolean> {
+  // The working directory of a session, for showing it before a clone. It
+  // leaves tmuxCheckSeq alone, so it cancels no listing in flight. Null means
+  // nothing was learned.
+  async readTmuxSessionPath(params: { sessionName: string }): Promise<string | null> {
+    if (this.state.status !== 'connected') {
+      return null;
+    }
+    try {
+      const result = await this.port.exec(tmuxAttachUtil.toSessionPathScript({ sessionName: params.sessionName }));
+
+      return tmuxAttachUtil.toSessionPathOf({ stdout: result.stdout });
+    } catch {
+      return null;
+    }
+  }
+
+  // A clone is a new session started in the given folder, or without one in
+  // the source session's working directory; when that directory cannot be read
+  // the clone starts in the default location.
+  async cloneTmuxSession(params: {
+    nextSessionName: string;
+    sessionName: string;
+    startPath?: string;
+  }): Promise<boolean> {
+    if (params.startPath !== undefined) {
+      return this.createTmuxSession({ sessionName: params.nextSessionName, startPath: params.startPath });
+    }
     const seq = ++this.tmuxCheckSeq;
     if (this.state.status !== 'connected') {
       return false;
@@ -789,7 +815,10 @@ export class TerminalSession {
   }
 
   private attachTmuxSessionInShell(params: { sessionName: string }): boolean {
-    return this.typeTmuxAttach(tmuxAttachUtil.toAttachSessionCommand({ sessionName: params.sessionName }));
+    const isTyped = this.typeTmuxAttach(tmuxAttachUtil.toAttachSessionCommand({ sessionName: params.sessionName }));
+    this.tmuxAttachTypedSessionName = isTyped ? params.sessionName : null;
+
+    return isTyped;
   }
 
   // Types an attach line into the shell and records, when it went out, that
@@ -906,6 +935,11 @@ export class TerminalSession {
   private toOwnCurrentSessionName(newestClientSessionName: string | null): string | null {
     if (!this.tmuxAttached) {
       return null;
+    }
+    // A listing right behind a typed attach can run before its client is up;
+    // the session it was typed for is then the current one.
+    if (newestClientSessionName === null && !this.isTmuxAttachSettled()) {
+      return this.tmuxAttachTypedSessionName;
     }
 
     return newestClientSessionName;

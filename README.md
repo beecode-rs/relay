@@ -48,7 +48,7 @@ The titles link to each feature's section in [resource/docs/features.md](resourc
 - **Test Connection** — a one-shot check in the server form, with host-key accept/reject.
 - **Host keys (TOFU)** — verified trust-on-first-use on connect, with SHA256 fingerprints and known_hosts-format storage.
 - **Terminal** — an interactive xterm-256color PTY shell with live resize and a dedicated landscape layout.
-- **Extra keys row**: ESC, `~`, TAB, SHIFT, CTRL, ALT, and arrows, plus an F1-F12 layer, with hidden-keyboard input, sticky modifiers and hold-to-repeat arrows.
+- **Extra keys row**: ESC, `~`, TAB, SHIFT, CTRL, ALT, and arrows, plus an F1-F12 layer, with hidden-keyboard input, sticky modifiers and hold-to-repeat keys.
 - **Text selection** — select text in the terminal, with optional selection-follows-finger.
 - **Tap to click**: inside a program that tracks the mouse (opencode, vim, tmux with mouse on), a tap reaches the remote side as a left click on the tapped cell.
 - **Pinch to zoom** — adjust the terminal font size with a pinch, or pick a size in settings.

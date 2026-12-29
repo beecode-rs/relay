@@ -6,6 +6,7 @@ import {
 } from '@/features/terminal/session-status-dot-util';
 import { useBlinkPhase } from '@/features/terminal/use-blink-phase';
 import { useReducedMotion } from '@/hooks/use-reduced-motion';
+import { useTerminalTheme } from '@/hooks/use-terminal-theme';
 
 const DOT_SIZE = 16;
 const RING_WIDTH = 3;
@@ -25,11 +26,12 @@ export type SessionStatusDotProps = {
 // timer instead of animating, because a looping color animation repaints
 // every frame.
 export function SessionStatusDot({ status, testID }: SessionStatusDotProps) {
+  const { colors } = useTerminalTheme();
   const isReducedMotion = useReducedMotion();
   const fill = status === undefined ? 'empty' : sessionStatusDotUtil.toFill({ session: status });
   const ring = status === undefined ? 'none' : sessionStatusDotUtil.toRing({ session: status });
   const isBlinkOn = useBlinkPhase({ isBlinking: !isReducedMotion && sessionStatusDotUtil.isBlinking({ fill }) });
-  const ringColors = sessionStatusDotUtil.toRingColors({ ring });
+  const ringColors = sessionStatusDotUtil.toRingColors({ detachedColor: colors.dotRing, ring });
   const fillColor = sessionStatusDotUtil.toFillColor({ fill, isBlinkOn });
   const label = status === undefined ? 'status unknown' : sessionStatusDotUtil.toLabel({ session: status });
 

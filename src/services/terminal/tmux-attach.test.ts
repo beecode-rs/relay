@@ -386,6 +386,17 @@ describe('tmuxAttachUtil.toSessionPathOf', () => {
   });
 });
 
+describe('tmuxAttachUtil.toFolderSessionName', () => {
+  it.each([
+    { name: 'relay', path: '/home/user/relay' },
+    { name: 'relay', path: '/home/user/relay/' },
+    { name: 'my_app_v2', path: '/srv/my.app:v2' },
+    { name: null, path: '/' },
+  ])('names $path as $name', ({ name, path }) => {
+    expect(tmuxAttachUtil.toFolderSessionName({ path })).toBe(name);
+  });
+});
+
 describe('tmuxAttachUtil.toCloneSessionName', () => {
   it('numbers the first clone of a session without a number', () => {
     expect(tmuxAttachUtil.toCloneSessionName({ sessionName: 'work', sessionNames: [] })).toBe('work-01');

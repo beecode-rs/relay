@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen } from '@testing-library/react-native';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react-native';
 import type { ReactElement } from 'react';
 
 import { constant } from '@/constants/constant';
@@ -96,6 +96,14 @@ const activeSelection = (activeMarker: TerminalSelectionState['activeMarker']): 
 
 const key = (label: string) => {
   return screen.getByRole('button', { name: label });
+};
+
+const touchEvent = () => {
+  return {
+    currentTarget: { measure: jest.fn() },
+    nativeEvent: { pageX: 0, pageY: 0, timestamp: Date.now(), touches: [] },
+    persist: jest.fn(),
+  };
 };
 
 const layersButton = () => {
@@ -204,10 +212,25 @@ describe('ExtraKeysRow', () => {
     ]);
   });
 
-  it('sends pipe on long-press of the dash key', async () => {
-    const { onWrite } = await renderRow();
-    await fireEvent(key('-'), 'longPress');
-    expect(onWrite).toHaveBeenCalledWith('|');
+  it('lights up a key of every layer only while it is pressed', async () => {
+    await renderRow({ isSelectionAcceptable: false });
+    const expectPressFeedback = async (name: string) => {
+      expect(activeBackgroundOf(key(name))).toBeNull();
+      await fireEvent(key(name), 'responderGrant', touchEvent());
+      expect(activeBackgroundOf(key(name))).toBe('#5c5c8a');
+      await fireEvent(key(name), 'responderTerminate', touchEvent());
+      await waitFor(() => {
+        expect(activeBackgroundOf(key(name))).toBeNull();
+      });
+    };
+    await expectPressFeedback('ESC');
+    await expectPressFeedback('/');
+    await expectPressFeedback('Toggle keyboard');
+    await expectPressFeedback('Extra key layers');
+    await fireEvent.press(layersButton());
+    await expectPressFeedback('F1');
+    await fireEvent.press(layersButton());
+    await expectPressFeedback('Start selection');
   });
 
   it('sends tilde from the tilde key', async () => {
@@ -571,13 +594,58 @@ describe('ExtraKeysRow', () => {
       expect(onModifierUsed).toHaveBeenCalledTimes(2);
     });
 
-    it('does not repeat a held key that is not an arrow', async () => {
+    it.each([
+      { label: 'ESC', sequence: '\x1b' },
+      { label: 'TAB', sequence: '\t' },
+      { label: '/', sequence: '/' },
+      { label: '-', sequence: '-' },
+      { label: '~', sequence: '~' },
+      { label: 'HOME', sequence: '\x1b[H' },
+      { label: 'END', sequence: '\x1b[F' },
+      { label: 'PGUP', sequence: '\x1b[5~' },
+      { label: 'PGDN', sequence: '\x1b[6~' },
+    ])('repeats a held $label until it is released', async ({ label, sequence }) => {
       const { onWrite } = await renderRow();
-      await fireEvent(key('PGUP'), 'pressIn');
+      const { initialDelayMs, intervalMs } = constant.keyboard.repeat;
+      await fireEvent(key(label), 'pressIn');
+      await act(async () => {
+        jest.advanceTimersByTime(initialDelayMs + intervalMs);
+      });
+      await fireEvent(key(label), 'pressOut');
+      await fireEvent.press(key(label));
+      await act(async () => {
+        jest.advanceTimersByTime(intervalMs * 10);
+      });
+      expect(writtenSequences(onWrite)).toEqual([sequence, sequence, sequence]);
+    });
+
+    it('does not repeat a held modifier or function key', async () => {
+      const { onWrite } = await renderRow();
+      await fireEvent(key('CTRL'), 'pressIn');
+      await fireEvent.press(layersButton());
+      await fireEvent(key('F1'), 'pressIn');
       await act(async () => {
         jest.advanceTimersByTime(constant.keyboard.repeat.initialDelayMs * 2);
       });
       expect(onWrite).not.toHaveBeenCalled();
+    });
+
+    it('stops repeating when the connection drops or the layer changes mid-hold', async () => {
+      const { onWrite, rerender } = await renderRow();
+      const { initialDelayMs } = constant.keyboard.repeat;
+      await fireEvent(key('/'), 'pressIn');
+      await rerender({ isConnected: false });
+      await act(async () => {
+        jest.advanceTimersByTime(initialDelayMs * 2);
+      });
+      expect(writtenSequences(onWrite)).toEqual(['/']);
+      await rerender({ isConnected: true });
+      await fireEvent(key('/'), 'pressIn');
+      await fireEvent.press(layersButton());
+      await act(async () => {
+        jest.advanceTimersByTime(initialDelayMs * 2);
+      });
+      expect(writtenSequences(onWrite)).toEqual(['/', '/']);
     });
 
     it('sends nothing from a held arrow while disconnected', async () => {

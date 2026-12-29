@@ -1,3 +1,4 @@
+import type { TerminalSelectionColors } from '@/components/theme/terminal-theme';
 import { constant } from '@/constants/constant';
 import type {
   TerminalSelectionMarkerName,
@@ -217,9 +218,10 @@ export const terminalViewUtil = {
 
   splitRowForSelection(params: {
     selection: TerminalRowSelection;
+    selectionColors: TerminalSelectionColors;
     segments: StyledSegment[];
   }): TerminalRowPiece[] {
-    const { selection, segments } = params;
+    const { selection, selectionColors, segments } = params;
     const columnEnds = this._columnEndsOf(segments);
     const rowEndColumn = columnEnds[columnEnds.length - 1] ?? 0;
     const furthestColumn = Math.max(
@@ -241,7 +243,7 @@ export const terminalViewUtil = {
     return paddedSegments.flatMap((segment, segmentIndex) => {
       const columnStart = columnEnds[segmentIndex] - terminalUnicodeWidthUtil.widthOf(segment.text);
 
-      return this._selectionPiecesOf({ columnStart, selection, segment });
+      return this._selectionPiecesOf({ columnStart, selection, selectionColors, segment });
     });
   },
 
@@ -374,21 +376,25 @@ export const terminalViewUtil = {
     }, []);
   },
 
-  _markerBackgroundColorOf(kind: SelectionCellKind, activeMarker: TerminalSelectionMarkerName): string {
+  _markerBackgroundColorOf(
+    kind: SelectionCellKind,
+    activeMarker: TerminalSelectionMarkerName,
+    selectionColors: TerminalSelectionColors
+  ): string {
     if (kind === 'selected') {
-      return constant.terminal.selection.bg;
+      return selectionColors.bg;
     }
     if (kind === 'fromMarker' && activeMarker === 'from') {
-      return constant.terminal.selection.fromActiveBg;
+      return selectionColors.fromActiveBg;
     }
     if (kind === 'fromMarker') {
-      return constant.terminal.selection.fromBg;
+      return selectionColors.fromBg;
     }
     if (activeMarker === 'to') {
-      return constant.terminal.selection.toActiveBg;
+      return selectionColors.toActiveBg;
     }
 
-    return constant.terminal.selection.toBg;
+    return selectionColors.toBg;
   },
 
   _nonEmptySegments(segments: StyledSegment[]): StyledSegment[] {
@@ -400,9 +406,10 @@ export const terminalViewUtil = {
   _selectionPiecesOf(params: {
     columnStart: number;
     selection: TerminalRowSelection;
+    selectionColors: TerminalSelectionColors;
     segment: StyledSegment;
   }): TerminalRowPiece[] {
-    const { columnStart, selection, segment } = params;
+    const { columnStart, selection, selectionColors, segment } = params;
     // Grapheme spans, not per-code-unit columns: a wide emoji or a joined
     // cluster highlights as one unit.
     const cells = terminalUnicodeWidthUtil.toGraphemes(segment.text).map((grapheme) => {
@@ -432,7 +439,7 @@ export const terminalViewUtil = {
       }
 
       return {
-        backgroundColor: this._markerBackgroundColorOf(run.kind, selection.activeMarker),
+        backgroundColor: this._markerBackgroundColorOf(run.kind, selection.activeMarker, selectionColors),
         segment: { ...segment, text: run.text },
       };
     });

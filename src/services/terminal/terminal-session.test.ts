@@ -625,6 +625,19 @@ describe('TerminalSession tmux check', () => {
     expect(result).toEqual({ kind: 'sessions', currentSessionName: null, sessionNames: ['work', 'play'] });
   });
 
+  it('names the session of an attach typed a moment ago whose client is not listed yet', async () => {
+    const { bridge, session } = createHarness();
+    bridge.queueExecResult({ exitCode: 0, stderr: '', stdout: 'tmux=present\nuid=1000\n' });
+    await session.start(profile, { shouldAttachTmux: false });
+    await session.listTmuxSessions();
+    expect(await session.focusTmuxSession({ sessionName: 'play' })).toBe(true);
+    bridge.queueExecResult({ exitCode: 0, stderr: '', stdout: 'ts=work\nts=play\nrc=0\n' });
+
+    const result = await session.listTmuxSessions();
+
+    expect(result).toEqual({ kind: 'sessions', currentSessionName: 'play', sessionNames: ['work', 'play'] });
+  });
+
   it('returns an empty tmux session list while not connected', async () => {
     const { bridge, session } = createHarness();
     const result = await session.listTmuxSessions();
@@ -789,7 +802,46 @@ describe('TerminalSession.createTmuxSession', () => {
   });
 });
 
+describe('TerminalSession.readTmuxSessionPath', () => {
+  it('reads the working directory of the session', async () => {
+    const { bridge, session } = createHarness();
+    bridge.queueExecResult({ exitCode: 0, stderr: '', stdout: 'tmux=missing\n' });
+    await session.start(profile);
+    bridge.queueExecResult({ exitCode: 0, stderr: '', stdout: '/srv/app\n' });
+
+    expect(await session.readTmuxSessionPath({ sessionName: 'work' })).toBe('/srv/app');
+  });
+
+  it('answers null while not connected or when the read fails', async () => {
+    const { bridge, session } = createHarness();
+    expect(await session.readTmuxSessionPath({ sessionName: 'work' })).toBeNull();
+    bridge.queueExecResult({ exitCode: 0, stderr: '', stdout: 'tmux=missing\n' });
+    await session.start(profile);
+    bridge.queueExecResult(new Error('exec failed'));
+
+    expect(await session.readTmuxSessionPath({ sessionName: 'work' })).toBeNull();
+  });
+});
+
 describe('TerminalSession.cloneTmuxSession', () => {
+  it('creates the clone in the given folder without reading the source path', async () => {
+    const { bridge, session } = createHarness();
+    bridge.queueExecResult({ exitCode: 0, stderr: '', stdout: 'tmux=missing\n' });
+    await session.start(profile);
+
+    const wasCloned = await session.cloneTmuxSession({
+      nextSessionName: 'other',
+      sessionName: 'work',
+      startPath: '/srv/other',
+    });
+
+    expect(wasCloned).toBe(true);
+    expect(bridge.execCalls).not.toContain(tmuxAttachUtil.toSessionPathScript({ sessionName: 'work' }));
+    expect(bridge.execCalls).toContain(
+      tmuxAttachUtil.toCreateSessionScript({ sessionName: 'other', startPath: '/srv/other' })
+    );
+  });
+
   it('creates the clone in the source session working directory', async () => {
     const { bridge, session } = createHarness();
     bridge.queueExecResult({ exitCode: 0, stderr: '', stdout: 'tmux=missing\n' });
